@@ -111,6 +111,8 @@ internal fun SettingsScreen(serverOnline: Boolean?, onBack: () -> Unit) {
     var audioDelayMs by remember { mutableStateOf(Prefs.getAudioDelayMs(context)) }
     var upscaleMode by remember { mutableStateOf(Prefs.getUpscaleMode(context)) }
     var showServerDialog by remember { mutableStateOf(false) }
+    var nickname by remember { mutableStateOf(Prefs.getViewerNickname(context)) }
+    var showNicknameDialog by remember { mutableStateOf(false) }
     var showPreview by remember { mutableStateOf(false) }
     val update by com.nxremoteplay.punchclient.UpdateCheck.state.collectAsState()
 
@@ -135,6 +137,15 @@ internal fun SettingsScreen(serverOnline: Boolean?, onBack: () -> Unit) {
                         value = customServer.ifBlank { "Not set" },
                         chevron = true,
                         onClick = { showServerDialog = true }),
+                    SettingsItem(
+                        "ring",
+                        "Nickname",
+                        "The name a host sees for this phone, so it can tell viewers apart. Empty uses the phone's own name.",
+                        value = com.nxremoteplay.punchclient.ViewerName.clean(nickname).ifEmpty {
+                            com.nxremoteplay.punchclient.ViewerName.deviceName(context)
+                        },
+                        chevron = true,
+                        onClick = { showNicknameDialog = true }),
                     SettingsItem(
                         "phone",
                         "Force cellular data (testing)",
@@ -378,6 +389,21 @@ internal fun SettingsScreen(serverOnline: Boolean?, onBack: () -> Unit) {
 
     if (showPreview) TouchControlsPreview { showPreview = false }
 
+    if (showNicknameDialog) {
+        NameDialog(
+            title = "Nickname",
+            initial = nickname,
+            maxLen = com.nxremoteplay.punchclient.ViewerName.MAX_CHARS,
+            placeholder = "Empty uses this phone's name",
+            onSave = { value ->
+                Prefs.setViewerNickname(context, value)
+                nickname = Prefs.getViewerNickname(context)
+                showNicknameDialog = false
+            },
+            onDismiss = { showNicknameDialog = false },
+        )
+    }
+
     if (showServerDialog) {
         var editValue by remember { mutableStateOf(customServer) }
         fun commit() {
@@ -412,6 +438,7 @@ internal fun SettingsScreen(serverOnline: Boolean?, onBack: () -> Unit) {
                     centered = false,
                     placeholder = "IP or name, optional :port (default 7921)",
                     openOnStart = true,
+                    keepVisible = false,
                     // The dialog is only a text box: Done / Start saves and closes it with the
                     // keyboard, B closes both without saving.
                     onClosed = { accepted -> if (accepted) commit() else showServerDialog = false },
@@ -425,6 +452,47 @@ internal fun SettingsScreen(serverOnline: Boolean?, onBack: () -> Unit) {
             },
         )
     }
+}
+
+// A dialog that is only a text box with the app's keyboard: Done / Start or Save keeps the text,
+// B or Cancel closes without saving.
+@Composable
+internal fun NameDialog(
+    title: String,
+    initial: String,
+    maxLen: Int,
+    placeholder: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var editValue by remember { mutableStateOf(initial) }
+    AlertDialog(
+        modifier =
+            Modifier.onPreviewKeyEvent { e ->
+                if (e.key == Key.ButtonB && e.type == KeyEventType.KeyUp) {
+                    onDismiss()
+                    true
+                } else false
+            },
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            ControllerField(
+                value = editValue,
+                onValueChange = { newValue: String -> editValue = newValue },
+                title = title,
+                kind = KbKind.Text,
+                maxLen = maxLen,
+                centered = false,
+                placeholder = placeholder,
+                openOnStart = true,
+                keepVisible = false,
+                onClosed = { accepted -> if (accepted) onSave(editValue.trim()) else onDismiss() },
+            )
+        },
+        confirmButton = { TextButton(onClick = { onSave(editValue.trim()) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable
@@ -682,7 +750,11 @@ private fun TouchControlsPreview(onClose: () -> Unit) {
                     factory = { ctx ->
                         com.nxremoteplay.punchclient
                             .TouchControllerView(
-                                ctx, { _, _, _, _, _ -> }, { _, _, _ -> }, startVisible = true)
+                                ctx,
+                                { _, _, _, _, _ -> },
+                                { _, _, _ -> },
+                                startVisible = true,
+                                rememberVisibility = false)
                             .also { controller = it }
                     },
                 )

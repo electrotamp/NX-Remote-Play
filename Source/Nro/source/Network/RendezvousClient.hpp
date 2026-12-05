@@ -50,6 +50,10 @@ bool SendInputState(bool touchActive, float touchX, float touchY, uint64_t butto
 
 void SendHomeTap();
 
+void SetControllerEnabled(bool enabled);
+void SetViewerName(const std::string &name);
+void SetDeviceId(const uint8_t *id);
+
 // Stop connector workers before platform teardown. Safe when disconnected.
 void Shutdown();
 } // namespace Connector

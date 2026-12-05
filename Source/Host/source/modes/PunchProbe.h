@@ -13,7 +13,7 @@
 //     one - required because simultaneous-open needs both sides connecting from the same
 //     local port their peer was told about. This probe tests only whether bind()-then-
 //     connect() to a specific local port works AT ALL on this platform/libnx version - not
-//     yet a real punch against a live peer, and NOT bound to TCP_MODE's real 9911/9922
+//     yet a real punch against a live peer, and NOT bound to the old SysDVR network mode's 9911/9922
 //     ports (uses its own dedicated test port instead), so a failure here can never affect
 //     real video/audio streaming.
 //

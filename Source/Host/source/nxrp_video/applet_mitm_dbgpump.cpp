@@ -344,7 +344,7 @@ void DebugPumpLogStats(const char *who)
 {
     DebugPumpStats s;
     DebugPumpGetStats(std::addressof(s));
-    LogLine(
+    LogDev(
         "   %s: debug events %u (+%u threads, -%u threads, %u other, %u faults left to the game) in %u wakes; continued %u (cores 0-3: %u/%u/%u/%u), busy %u, failed %u (last rc 0x%x); longest hold %llu us%s",
         who, s.events, s.created, s.exited, s.other, s.faults, s.wakes, s.continues, s.per_core[0], s.per_core[1],
         s.per_core[2], s.per_core[3], s.busy, s.failed, s.last_fail_rc,

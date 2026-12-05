@@ -22,9 +22,10 @@ class TouchControllerView(
     context: Context,
     private val pad: (Long, Int, Int, Int, Int) -> Unit,
     private val touch: (Boolean, Int, Int) -> Unit,
-    // Streams start with the controls hidden (TV and external-controller use); the settings
-    // preview passes true.
+    // Streams show the controls as the user last left them (hidden the first time, for TV and
+    // external-controller use); the settings preview always shows them and remembers nothing.
     startVisible: Boolean = false,
+    private val rememberVisibility: Boolean = true,
 ) : View(context) {
     data class Control(
         val id: String,
@@ -74,7 +75,8 @@ class TouchControllerView(
     var editing = false
         private set
 
-    var controlsVisible = startVisible
+    var controlsVisible =
+        if (rememberVisibility) prefs.getBoolean("controlsVisible", startVisible) else startVisible
         private set
 
     private var buttonVibration = prefs.getBoolean("buttonVibration", true)
@@ -134,6 +136,7 @@ class TouchControllerView(
         releaseAll()
         editing = value
         controlsVisible = true
+        saveVisibility()
         invalidate()
     }
 
@@ -146,7 +149,12 @@ class TouchControllerView(
         releaseAll()
         controlsVisible = !controlsVisible
         editing = false
+        saveVisibility()
         invalidate()
+    }
+
+    private fun saveVisibility() {
+        if (rememberVisibility) prefs.edit().putBoolean("controlsVisible", controlsVisible).apply()
     }
 
     private fun savePositions() {

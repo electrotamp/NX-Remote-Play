@@ -9,4 +9,7 @@
 bool ClientInputApplySlot(int slot, const u8 *packet, size_t size);
 void ClientInputService(void);
 void ClientInputReleaseSlot(int slot); // that slot's pad and HOME, and the touchscreen if it owns it
+// Lets go of what a slot holds when its input is blocked: padLevel 1 centres its pad and lifts its touch (the pad keeps its
+// player place), 2 detaches the pad (frees the place); home releases a HOME it holds.
+void ClientInputLetGo(int slot, int padLevel, bool home);
 void ClientInputReleaseAll(void);      // every slot and the touchscreen

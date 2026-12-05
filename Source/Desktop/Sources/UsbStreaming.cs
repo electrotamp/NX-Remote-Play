@@ -38,6 +38,16 @@ namespace NxRemotePlay.Client.Sources
         public string SessionPassword { get; private set; } = "";
         // Capability bit 64: the console accepts per-viewer pads in slots 1..n (multi-viewer firmware); byte 13 is n.
         public int ExtraSlotCapacity { get; private set; }
+        // Capability bit 128: the console takes the USB video bitrate during the stream (control operation 10).
+        public bool SupportsVideoBitrate { get; private set; }
+        // Capability bit 256: after operation 11 the console reports the bitrate it is using about once a second (magic NXV1).
+        public bool SupportsRateReport { get; private set; }
+        // Capability bit 512: operation 12 asks the console for a keyframe (it otherwise sends one every 240 frames over USB).
+        public bool SupportsKeyframeRequest { get; private set; }
+        public const uint RateReportMagic = 0x3156584E;
+        // The console's last report: bits per second, and whether that is Auto's own choice; 0 = no report yet.
+        public uint ReportedBps { get; private set; }
+        public bool ReportedAuto { get; private set; }
         bool closed = false;
         readonly DvrUsbDevice device;
         protected UsbEndpointReader reader;
@@ -199,6 +209,19 @@ namespace NxRemotePlay.Client.Sources
                     finally { packet.Buffer?.Free(); }
                     continue;
                 }
+                if (header.Magic == RateReportMagic && SupportsRateReport)
+                {
+                    try
+                    {
+                        if (header.DataSize == 64 && packet.Buffer is { } buffer && buffer.Length >= 8)
+                        {
+                            ReportedBps = BinaryPrimitives.ReadUInt32LittleEndian(buffer.Span);
+                            ReportedAuto = BinaryPrimitives.ReadUInt32LittleEndian(buffer.Span[4..]) != 0;
+                        }
+                    }
+                    finally { packet.Buffer?.Free(); }
+                    continue;
+                }
                 if (header.Magic == UsbOwnerProtocol.ResponseMagic || header.Magic == UsbDelegationProtocol.ResponseMagic)
                 {
                     try
@@ -280,6 +303,12 @@ namespace NxRemotePlay.Client.Sources
             enrollmentNegotiated = EnrollmentOffered(caps, negotiateOwner);
             CanEnroll = enrollmentNegotiated;
             ExtraSlotCapacity = (caps & 64) != 0 ? Math.Min((int)bytes[13], 3) : 0;
+            SupportsVideoBitrate = SupportsInput && (caps & 128) != 0;   // control frames are read only with controls on
+            SupportsRateReport = SupportsVideoBitrate && (caps & 256) != 0;
+            SupportsKeyframeRequest = SupportsInput && (caps & 512) != 0;
+            if (SupportsKeyframeRequest) Bridge.KeyframeRequests.Attach(this, RequestKeyframe);
+            else Bridge.KeyframeRequests.Detach(this);
+            ReportedBps = 0;
             Bridge.PadFlowLog.Event("capabilities", 0, $"extra_slots={ExtraSlotCapacity} advertised={bytes[13]} slots_byte={bytes[12]} input={SupportsInput}");
             inputSession = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(208));
             string Field(int offset, int length) => Encoding.UTF8.GetString(bytes, offset, length).TrimEnd('\0');
@@ -317,11 +346,15 @@ namespace NxRemotePlay.Client.Sources
 
         public Task SendInput(byte[] packet) => SendInput(0, packet);
 
+        // Every pad, the desktop's own included, can give its player place back (operation 5 frees any slot on the console).
+        public bool TakesPadRelease => SupportsInput;
+
         // Slot 0 is the hosting desktop's pad; slots 1..ExtraSlotCapacity are remote viewers' pads.
         public async Task SendInput(int slot, byte[] packet)
         {
             if (!SupportsInput || closed || Cancellation.IsCancellationRequested) return;
             if (slot < 0 || slot > ExtraSlotCapacity) throw new ArgumentOutOfRangeException(nameof(slot));
+            if (packet.Length == 5 && packet[0] == PadRelease.PacketType) { await ReleaseSlot(slot); return; }
             await inputWrites.WaitAsync(Cancellation).ConfigureAwait(false);
             try
             {
@@ -335,10 +368,10 @@ namespace NxRemotePlay.Client.Sources
             finally { inputWrites.Release(); }
         }
 
-        // Operation 5 for one slot: the console detaches that slot's virtual pad (a remote viewer left).
+        // Operation 5 for one slot: the console detaches that slot's virtual pad (a viewer left or turned its controller off).
         public async Task ReleaseSlot(int slot)
         {
-            if (slot < 1 || slot > ExtraSlotCapacity) throw new ArgumentOutOfRangeException(nameof(slot));
+            if (slot < 0 || slot > ExtraSlotCapacity) throw new ArgumentOutOfRangeException(nameof(slot));
             if (!SupportsInput || closed || Cancellation.IsCancellationRequested) return;
             await inputWrites.WaitAsync(Cancellation).ConfigureAwait(false);
             try
@@ -351,6 +384,86 @@ namespace NxRemotePlay.Client.Sources
                 Bridge.PadFlowLog.Event("release", slot);
             }
             finally { inputWrites.Release(); }
+        }
+
+        // Operation 10: the USB video bitrate in kbps (0 = Auto, the console finds the highest rate that keeps every game frame).
+        // Applied by the console between two frames, without restarting the stream.
+        public async Task SendVideoBitrate(uint kbps)
+        {
+            if (!SupportsVideoBitrate || closed || Cancellation.IsCancellationRequested) return;
+            await inputWrites.WaitAsync(Cancellation).ConfigureAwait(false);
+            try
+            {
+                if (closed || Cancellation.IsCancellationRequested) return;
+                var frame = BitrateFrame(++inputSequence, inputSession, kbps);
+                var (err, transfer) = await writer.WriteAsync(frame, 500).ConfigureAwait(false);
+                if (err != LibUsbDotNet.Error.Success || transfer != frame.Length)
+                    throw new Exception("USB bitrate delivery failed: " + err);
+            }
+            finally { inputWrites.Release(); }
+        }
+
+        // Operation 11: ask for the console's bitrate reports (once per session; the console keeps sending until it ends).
+        public async Task RequestRateReports()
+        {
+            if (!SupportsRateReport || closed || Cancellation.IsCancellationRequested) return;
+            await inputWrites.WaitAsync(Cancellation).ConfigureAwait(false);
+            try
+            {
+                if (closed || Cancellation.IsCancellationRequested) return;
+                var frame = RateReportFrame(++inputSequence, inputSession);
+                var (err, transfer) = await writer.WriteAsync(frame, 500).ConfigureAwait(false);
+                if (err != LibUsbDotNet.Error.Success || transfer != frame.Length)
+                    throw new Exception("USB bitrate report request failed: " + err);
+            }
+            finally { inputWrites.Release(); }
+        }
+
+        // Operation 12: ask the console for a keyframe now (through Bridge.KeyframeRequests, which spaces requests out).
+        public async Task RequestKeyframe()
+        {
+            if (!SupportsKeyframeRequest || closed || Cancellation.IsCancellationRequested) return;
+            await inputWrites.WaitAsync(Cancellation).ConfigureAwait(false);
+            try
+            {
+                if (closed || Cancellation.IsCancellationRequested) return;
+                var frame = KeyframeRequestFrame(++inputSequence, inputSession);
+                var (err, transfer) = await writer.WriteAsync(frame, 500).ConfigureAwait(false);
+                if (err != LibUsbDotNet.Error.Success || transfer != frame.Length)
+                    throw new Exception("USB keyframe request failed: " + err);
+            }
+            finally { inputWrites.Release(); }
+        }
+
+        internal static byte[] KeyframeRequestFrame(uint sequence, ulong session)
+        {
+            var frame = RateReportFrame(sequence, session);
+            frame[12] = 12;
+            return frame;
+        }
+
+        internal static byte[] BitrateFrame(uint sequence, ulong session, uint kbps)
+        {
+            var frame = new byte[64];
+            BinaryPrimitives.WriteUInt32LittleEndian(frame, 0x3143584E);
+            BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(4), 1);
+            BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(6), 4);
+            BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(8), sequence);
+            frame[12] = 10;
+            BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(16), session);
+            BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(24), kbps);
+            return frame;
+        }
+
+        internal static byte[] RateReportFrame(uint sequence, ulong session)
+        {
+            var frame = new byte[64];
+            BinaryPrimitives.WriteUInt32LittleEndian(frame, 0x3143584E);
+            BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(4), 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(8), sequence);
+            frame[12] = 11;
+            BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(16), session);
+            return frame;
         }
 
         internal static byte[] ReleaseFrame(uint sequence, ulong session, byte slot)
@@ -506,6 +619,7 @@ namespace NxRemotePlay.Client.Sources
                 return;
 
             closed = true;
+            Bridge.KeyframeRequests.Detach(this);
             SupportsInput = false;
             ResetOwnerProof();
             SessionId = SessionPassword = "";

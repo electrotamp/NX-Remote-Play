@@ -24,7 +24,7 @@ internal static class BridgeJoinConnector
                 }
             }
         var route = await signaling.Join(id, password, cancel);
-        long remaining = route.ExpiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long remaining = route.ExpiresAt - (DateTimeOffset.UtcNow + signaling.ServerClockOffset).ToUnixTimeMilliseconds();
         if (route.Id != id || route.Generation == 0 || route.Kind > 1 || remaining <= 0 || remaining > 20000)
             throw new IOException("The host route is expired or invalid.");
         var direct = route.Kind == 0 ? DirectJoinRoute.Parse(route.Endpoint) : null;

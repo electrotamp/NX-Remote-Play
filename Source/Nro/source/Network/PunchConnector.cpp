@@ -4,6 +4,9 @@
 #include "UdpVideoSession.hpp"
 #include "DnsClient.hpp"
 #include "TicketLogRedaction.hpp"
+#include "ViewerName.hpp"
+#include "DeviceId.hpp"
+#include "DeviceKey.hpp"
 
 #include <switch.h>
 #include <switch/crypto/sha256.h>
@@ -62,6 +65,16 @@ std::mutex g_sendMutex;
 // its source address (a join from inside the console's own house). Only used on the internet path.
 uint8_t g_connTicket[6] = {};
 bool g_haveConnTicket = false;
+
+// Handshake announcements (COMPATIBILITY.md K2): a console that lists viewers by name writes ViewerNameAck into
+// response bytes 36..39, one that can free a viewer's pad on request writes PadReleaseAck into bytes 40..43.
+// Older consoles leave both zero, so nothing extra is ever sent to them.
+constexpr uint32_t ViewerNameAck = 0x4d414e4e;
+constexpr uint32_t PadReleaseAck = 0x4c524450;
+std::string g_viewerName; // guarded by g_mutex; read by the worker after the handshake
+DeviceId::Id g_deviceId{}; // guarded by g_mutex; all zero = none (nothing is sent)
+std::atomic<bool> g_hostTakesPadRelease{false};
+std::atomic<bool> g_controllerEnabled{true};
 
 // input edge-tracking (UI thread only)
 bool g_prevTouch = false;
@@ -268,7 +281,7 @@ std::string SendWake(const sockaddr_in &server, const std::string &id, const std
     if (s < 0)
         return "no socket";
     SetTimeouts(s, 3000);
-    std::string msg = "PUNCHWAKE " + id + " " + pw + "\n";
+    std::string msg = "PUNCHWAKE " + id + " " + pw + NXRP_RENDEZVOUS_TAG "\n";
     sendto(s, msg.data(), msg.size(), 0, (const sockaddr *)&server, sizeof(server));
     char buf[64] = {};
     ssize_t r = recv(s, buf, sizeof(buf) - 1, 0);
@@ -535,6 +548,47 @@ void RunSession(int s, const std::string &via, const sockaddr_in &server)
         close(s);
         return Fail("Video: the console rejected the handshake (code " + std::to_string(code) + ").");
     }
+    const auto responseU32 = [&](int at) {
+        return response[at] | (response[at + 1] << 8) | (response[at + 2] << 16) | ((uint32_t)response[at + 3] << 24);
+    };
+    g_hostTakesPadRelease.store(responseU32(40) == PadReleaseAck);
+    std::string viewerName;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        viewerName = g_viewerName;
+    }
+    if (!viewerName.empty() && responseU32(36) == ViewerNameAck)
+    {
+        // [0x7d][byte count][UTF-8 name]; the name is already cleaned to at most 24 characters (96 bytes).
+        uint8_t pkt[2 + ViewerName::MaxBytes];
+        const size_t n = std::min(viewerName.size(), (size_t)ViewerName::MaxBytes);
+        pkt[0] = ViewerName::PacketType;
+        pkt[1] = (uint8_t)n;
+        memcpy(pkt + 2, viewerName.data(), n);
+        if (SendAll(s, pkt, 2 + n))
+            Log("Video: sent this Switch's name to the console");
+    }
+    DeviceId::Id deviceId;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        deviceId = g_deviceId;
+    }
+    if (DeviceId::Valid(deviceId) && responseU32(DeviceId::AckOffset) == DeviceId::Ack)
+    {
+        // [0x7c][16 bytes]: lets the console remember this Switch's viewer permissions.
+        uint8_t pkt[1 + DeviceId::Bytes];
+        pkt[0] = DeviceId::PacketType;
+        memcpy(pkt + 1, deviceId.data(), DeviceId::Bytes);
+        if (SendAll(s, pkt, sizeof(pkt)))
+            Log("Video: sent this Switch's device ID to the console");
+    }
+    if (responseU32(DeviceKey::AckOffset) == DeviceKey::Ack)
+    {
+        // proves this Switch's device key, so the console can trust it
+        uint8_t pkt[DeviceKey::PacketSize];
+        if (DeviceKey::Packet(response + DeviceKey::ChallengeOffset, pkt) && SendAll(s, pkt, sizeof(pkt)))
+            Log("Video: proved this Switch's device key to the console");
+    }
 
     g_sock.store(s);
     SetState(State::Connected);
@@ -668,7 +722,7 @@ void Worker(sockaddr_in server, std::string id, std::string pw, bool tryLan)
             continue;
         }
         SetTimeouts(r, 10000);
-        std::string cmd = std::string(useTicketJoin ? "PUNCHJOIN2 " : "PUNCHJOIN ") + id + " " + pw + "\n";
+        std::string cmd = std::string(useTicketJoin ? "PUNCHJOIN2 " : "PUNCHJOIN ") + id + " " + pw + NXRP_RENDEZVOUS_TAG "\n";
         SendAll(r, (const uint8_t *)cmd.data(), cmd.size());
         reply.clear();
         RecvLine(r, reply);
@@ -788,6 +842,7 @@ void Connect(const std::string &serverHost, uint16_t serverPort, const std::stri
     g_needResync.store(false);
     g_requestKeyframe.store(false);
     g_haveConnTicket = false;
+    g_hostTakesPadRelease.store(false);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_queue.clear();
@@ -1060,9 +1115,11 @@ bool SendInputState(bool touchActive, float touchX, float touchY, uint64_t butto
     if (s < 0)
         return false;
 
-    // Controller: full state, only when it changes (PunchProbe.c ApplyControllerPacket).
+    // Controller: full state, only when it changes (PunchProbe.c ApplyControllerPacket). Nothing while the
+    // controller is off, so this Switch takes no player place on the console.
     const int32_t sticks[4] = {lx, ly, rx, ry};
-    if (buttons != g_lastButtons || memcmp(sticks, g_lastSticks, sizeof(sticks)) != 0)
+    if (g_controllerEnabled.load() &&
+        (buttons != g_lastButtons || memcmp(sticks, g_lastSticks, sizeof(sticks)) != 0))
     {
         g_lastButtons = buttons;
         memcpy(g_lastSticks, sticks, sizeof(sticks));
@@ -1141,6 +1198,20 @@ void SendHomeTap()
     g_homeReleaseAtMs.store(SteadyMs() + 150);
 }
 
+// [0x04][0][0][0][0]: the console frees this viewer's pad (only sent after PadReleaseAck). Caller holds g_sendMutex.
+static void SendPadReleaseLocked(int s)
+{
+    const uint8_t pkt[5] = {0x04, 0, 0, 0, 0};
+    SendAll(s, pkt, sizeof(pkt));
+    g_lastButtons = ~0ull; // the next press while on attaches a pad again and must be sent in full
+    g_lastSticks[0] = 1 << 30;
+    Log("Controller: asked the console to free this Switch's player place");
+}
+
+// A console without the HOME override attaches a pad for HOME; with the controller off, that place is given
+// back a second after the HOME release (same as the Android app).
+static std::atomic<long long> g_padReleaseAtMs{0};
+
 static void ServiceHomeRelease()
 {
     const long long due = g_homeReleaseAtMs.load();
@@ -1149,7 +1220,54 @@ static void ServiceHomeRelease()
         g_homeReleaseAtMs.store(0);
         SendSystemButton(false);
         Log("HOME: sent release");
+        if (!g_controllerEnabled.load() && g_hostTakesPadRelease.load())
+            g_padReleaseAtMs.store(SteadyMs() + 1000);
     }
+    const long long releaseDue = g_padReleaseAtMs.load();
+    if (releaseDue != 0 && SteadyMs() >= releaseDue)
+    {
+        g_padReleaseAtMs.store(0);
+        std::lock_guard<std::mutex> lock(g_sendMutex);
+        const int s = g_sock.load();
+        if (s >= 0 && !g_controllerEnabled.load())
+            SendPadReleaseLocked(s);
+    }
+}
+
+void SetControllerEnabled(bool enabled)
+{
+    const bool wasEnabled = g_controllerEnabled.exchange(enabled);
+    if (enabled || !wasEnabled || (State)g_state.load() != State::Connected)
+        return;
+    std::lock_guard<std::mutex> lock(g_sendMutex);
+    const int s = g_sock.load();
+    if (s < 0)
+        return;
+    // Let go of anything held first; only a pad the console already has (something was sent this session).
+    if (g_lastButtons != ~0ull)
+    {
+        uint8_t pkt[17] = {0x02};
+        SendAll(s, pkt, sizeof(pkt));
+    }
+    if (g_hostTakesPadRelease.load())
+        SendPadReleaseLocked(s);
+    else
+    {
+        g_lastButtons = ~0ull;
+        g_lastSticks[0] = 1 << 30;
+    }
+}
+
+void SetDeviceId(const uint8_t *id)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::copy(id, id + DeviceId::Bytes, g_deviceId.begin());
+}
+
+void SetViewerName(const std::string &name)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_viewerName = ViewerName::Clean(name);
 }
 
 void Shutdown()

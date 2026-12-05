@@ -150,6 +150,10 @@ input {
   color: #fff;
   outline-offset: 3px;
 }
+#nickname {
+  letter-spacing: normal;
+  font-size: 1.15rem;
+}
 #connect {
   margin-top: 14px;
   min-height: 52px;

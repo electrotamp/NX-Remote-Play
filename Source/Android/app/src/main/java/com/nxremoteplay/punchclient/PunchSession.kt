@@ -33,6 +33,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
+// Ends every rendezvous-server command so the server can refuse versions it no longer accepts.
+internal const val RENDEZVOUS_TAG = " V=" + BuildConfig.VERSION_NAME
+
 sealed class ConnectState {
     object Idle : ConnectState()
 
@@ -69,6 +72,11 @@ class PunchSession(private val context: Context) {
     private val _serverOnline = MutableStateFlow<Boolean?>(null)
     val serverOnline: StateFlow<Boolean?> = _serverOnline
 
+    // The home screen's announcement banner: the server's announcements, or "" for none (also while the server cannot
+    // be reached). Asked about once a minute by the same loop as the footer status.
+    private val _announcement = MutableStateFlow("")
+    val announcement: StateFlow<String> = _announcement
+
     // the "Server online/offline" footer probe. It used to start an endless loop in
     // init{} (one per PunchSession, never cancelled, a fresh socket + source port every 4-6 s),
     // so a recreated Activity multiplied it and the phone flooded the server's per-IP rate
@@ -84,6 +92,8 @@ class PunchSession(private val context: Context) {
             probeJob =
                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     var socket: DatagramSocket? = null
+                    var nextAnnounceMs = 0L
+                    var announceFailures = 0
                     try {
                         while (true) {
                             val busy =
@@ -98,6 +108,17 @@ class PunchSession(private val context: Context) {
                                     // dead: rebuild it
                                     socket.close()
                                     socket = null
+                                }
+                                if (System.currentTimeMillis() >= nextAnnounceMs) {
+                                    nextAnnounceMs = System.currentTimeMillis() + Announcements.IntervalMs
+                                    val reply =
+                                        Prefs.parseServerAddress(Prefs.getServerAddress(context))?.let {
+                                            Announcements.ask(it)
+                                        }
+                                    if (reply != null) {
+                                        announceFailures = 0
+                                        _announcement.value = Announcements.parse(reply)
+                                    } else if (++announceFailures >= 2) _announcement.value = ""
                                 }
                             }
                             delay(if (_serverOnline.value == true) 10_000 else 5_000)
@@ -120,7 +141,7 @@ class PunchSession(private val context: Context) {
         val server = Prefs.parseServerAddress(Prefs.getServerAddress(context)) ?: return false
         return try {
             s.soTimeout = 2_000
-            val msg = "REFRESH __PROBE__ __PROBE__\n".toByteArray(Charsets.US_ASCII)
+            val msg = "REFRESH __PROBE__ __PROBE__$RENDEZVOUS_TAG\n".toByteArray(Charsets.US_ASCII)
             s.send(DatagramPacket(msg, msg.size, InetSocketAddress(server.first, server.second)))
             val buf = ByteArray(64)
             s.receive(DatagramPacket(buf, buf.size))
@@ -482,7 +503,7 @@ class PunchSession(private val context: Context) {
         val s = DatagramSocket()
         return try {
             s.soTimeout = 3_000
-            val msg = "PUNCHWAKE $id $password\n".toByteArray(Charsets.US_ASCII)
+            val msg = "PUNCHWAKE $id $password$RENDEZVOUS_TAG\n".toByteArray(Charsets.US_ASCII)
             s.send(DatagramPacket(msg, msg.size, InetSocketAddress(host, port)))
             val buf = ByteArray(64)
             val reply = DatagramPacket(buf, buf.size)
@@ -529,7 +550,7 @@ class PunchSession(private val context: Context) {
                 relay.bind(InetSocketAddress(localPort))
                 relay.connect(InetSocketAddress(host, port), 10_000)
                 writeLine(
-                    relay, (if (useTicketJoin) "PUNCHJOIN2" else "PUNCHJOIN") + " $id $password")
+                    relay, (if (useTicketJoin) "PUNCHJOIN2" else "PUNCHJOIN") + " $id $password$RENDEZVOUS_TAG")
                 reply = readLine(relay, 10_000)
             } catch (ex: Exception) {
                 relay.close()
@@ -659,6 +680,9 @@ class PunchSession(private val context: Context) {
                 audioDelayMs = Prefs.getAudioDelayMs(context),
                 upscaleMode = Prefs.getUpscaleMode(context),
                 assets = context.assets,
+                viewerName = ViewerName.local(context),
+                onPadReleaseSupport = { hostTakesPadRelease = it },
+                deviceKeyPacket = DeviceKey::packet,
                 udpRendezvous =
                     Prefs.parseServerAddress(Prefs.getServerAddress(context))?.let {
                         InetSocketAddress.createUnresolved(it.first, it.second)
@@ -691,6 +715,7 @@ class PunchSession(private val context: Context) {
     private fun closeSocket() {
         bearer.stop()
         lastPad = null
+        hostTakesPadRelease = false
         physicalPad = PadState()
         touchPad = PadState()
         try {
@@ -751,6 +776,12 @@ class PunchSession(private val context: Context) {
             sendSystemButtons(true)
             delay(150)
             sendSystemButtons(false)
+            // A host without the HOME override attaches a pad for HOME; with the controller off,
+            // give that place back once the press is done.
+            if (!controllerEnabled && hostTakesPadRelease) {
+                delay(1000)
+                if (!controllerEnabled) sendRaw(PadRelease.packet())
+            }
         }
     }
 
@@ -768,6 +799,27 @@ class PunchSession(private val context: Context) {
     private var physicalPad = PadState()
     private var touchPad = PadState()
 
+    // "Controller: Off" sends no pad packets at all, so a phone that has not pressed anything
+    // takes no player place. HOME and touching the console's screen still work. Turning it off
+    // first lets go of anything held, then asks a host that supports it to free the place this
+    // phone already holds (PadRelease).
+    var controllerEnabled = Prefs.getControllerEnabled(context)
+        set(value) {
+            if (field == value) return
+            if (!value) {
+                physicalPad = PadState()
+                touchPad = PadState()
+                if (lastPad != null) sendMergedPad() // only a pad the console already has
+                lastPad = null
+                if (hostTakesPadRelease) sendRaw(PadRelease.packet())
+            }
+            field = value
+            Prefs.setControllerEnabled(context, value)
+        }
+
+    // Set from the handshake of the current connection.
+    @Volatile private var hostTakesPadRelease = false
+
     fun sendPad(keys: Long, lx: Int, ly: Int, rx: Int, ry: Int) {
         physicalPad = PadState(keys, lx, ly, rx, ry)
         sendMergedPad()
@@ -779,6 +831,7 @@ class PunchSession(private val context: Context) {
     }
 
     private fun sendMergedPad() {
+        if (!controllerEnabled) return
         val keys = physicalPad.keys or touchPad.keys
         val leftTouch = touchPad.lx != 0 || touchPad.ly != 0
         val rightTouch = touchPad.rx != 0 || touchPad.ry != 0

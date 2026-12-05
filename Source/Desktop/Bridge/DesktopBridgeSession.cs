@@ -23,6 +23,8 @@ internal sealed class DesktopBridgeSession : IAsyncDisposable
     readonly NativeForwarder native;
     readonly NativeLanDiscovery lan;
     readonly UdpmViewerPlace? udpm;
+    // Each viewer's own rate and the lower-rate copies.
+    readonly ViewerVideo video = new();
     BrowserPortMapping? udpMapping;
     readonly BridgeLease lease;
     readonly CancellationTokenSource cancel;
@@ -58,7 +60,8 @@ internal sealed class DesktopBridgeSession : IAsyncDisposable
             viewers = new ViewerRegistry(source, Input);
             // The same UDP video as a console hosting itself: one native viewer at a time (negative port = TCP video only).
             if (udpmPort >= 0) udpm = UdpmViewerPlace.TryOpen(udpmPort, message => Status?.Invoke(message));
-            native = new NativeForwarder(source.SessionId, source.SessionPassword, IPAddress.Any, authorized: () => Online, controls: Input, registry: viewers, udpm: udpm);
+            native = new NativeForwarder(source.SessionId, source.SessionPassword, IPAddress.Any, authorized: () => Online, controls: Input, registry: viewers, udpm: udpm, video: video);
+            video.CopyReady = (copy, packet, key) => { if (Online) { native.PublishCopy(copy, packet, key); Volatile.Read(ref rtc)?.PublishCopy(copy, packet, key); } };
             native.Start();
             if (udpm is not null) _ = MapUdpm(advertisedAddress);
             lan = new NativeLanDiscovery(source.SessionId, native, () => Online, cancel.Token, lanPort);
@@ -78,6 +81,7 @@ internal sealed class DesktopBridgeSession : IAsyncDisposable
             if (udpm is not null) udpm.DisposeAsync().AsTask().GetAwaiter().GetResult();
             if (viewers is not null) viewers.DisposeAsync().AsTask().GetAwaiter().GetResult();
             if (Input is not null) Input.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            video.Dispose();
             signal?.Dispose(); cancel.Dispose(); throw;
         }
     }
@@ -97,6 +101,7 @@ internal sealed class DesktopBridgeSession : IAsyncDisposable
     {
         if (!packet.Header.IsError) Interlocked.Exchange(ref lastMedia, Environment.TickCount64);
         if (!Online) return;
+        video.OnConsolePacket(packet);
         native.Publish(packet); Volatile.Read(ref rtc)?.Publish(packet);
     }
     async Task Heartbeat()
@@ -129,24 +134,26 @@ internal sealed class DesktopBridgeSession : IAsyncDisposable
     }
     async Task Run()
     {
+        bool retrying = false;   // after a failure the message stays put until the bridge is up, instead of flashing between the two
         try
         {
             while (!cancel.IsCancellationRequested)
             {
                 try
                 {
-                    Status?.Invoke("USB Viewer: connecting bridge");
+                    if (!retrying) Status?.Invoke("USB Viewer: connecting bridge");
                     if (Environment.TickCount64 - Interlocked.Read(ref lastMedia) > 5000) throw new IOException("USB media unavailable.");
                     var route = await lease.Execute(0, cancel.Token);
                     BrowserRtcHost? next = null;
                     if (https is not null)
                     {
                         var socket = await https.HostSocket(route.SocketToken ?? throw new IOException("Missing host signaling ticket."), cancel.Token);
-                        next = new BrowserRtcHost(socket, route.IceServers is null ? ice : BridgeIceConfiguration.Create(route.IceServers, route.RelayOnly), cancel.Token, Input, automaticControl: true, registry: viewers);
+                        next = new BrowserRtcHost(socket, route.IceServers is null ? ice : BridgeIceConfiguration.Create(route.IceServers, route.RelayOnly), cancel.Token, Input, automaticControl: true, registry: viewers, video: video);
                         Interlocked.Exchange(ref rtc, next);
                     }
                     Interlocked.Exchange(ref expires, route.ExpiresAt); Volatile.Write(ref online, true);
                     punch = new DesktopPunchHost(signal.ServerHost, () => lease.Route, () => Online, native, cancel.Token);
+                    retrying = false;
                     Status?.Invoke("Bridge Mode • " + source.SessionId);
                     while (!cancel.IsCancellationRequested)
                     {
@@ -160,7 +167,7 @@ internal sealed class DesktopBridgeSession : IAsyncDisposable
                 catch (OperationCanceledException) when (cancel.IsCancellationRequested) { break; }
                 catch (Exception error)
                 {
-                    await ClearRemote(); Status?.Invoke("Native hosting unavailable: " + error.Message);
+                    await ClearRemote(); retrying = true; Status?.Invoke("Native hosting unavailable: " + error.Message + " Trying again.");
                     // An uncertain server lease must expire before a new claim. The
                     // Switch's local attachment suppression expires independently if
                     // its USB media path stops making progress.
@@ -186,7 +193,9 @@ internal sealed class DesktopBridgeSession : IAsyncDisposable
         finally
         {
             local.OnMediaPacket -= Publish;
+            video.CopyReady = null;
             await lan.DisposeAsync(); await native.DisposeAsync();
+            video.Dispose();
             if (udpMapping is not null) await udpMapping.DisposeAsync();
             if (udpm is not null) await udpm.DisposeAsync();
             await viewers.DisposeAsync(); await Input.DisposeAsync();

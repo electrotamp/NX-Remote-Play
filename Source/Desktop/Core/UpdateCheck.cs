@@ -23,6 +23,8 @@ internal static class UpdateCheck
     public static string Latest = "";
 
     public static string Version { get; } = RunningVersion();
+    // Ends every rendezvous-server command so the server can refuse versions it no longer accepts.
+    public static string RendezvousTag { get; } = " V=" + Version;
 
     static string RunningVersion()
     {

@@ -120,7 +120,12 @@ namespace NxRemotePlay.Client.Targets.FileOutput
         int frameFreeSpaceInSamples = 0;
         // We encode the output as floats, this is required by the AAC encoder
         const int EncodedSampleSize = sizeof(float);
-        readonly Stopwatch sw = new();
+        // The console restarts its clock when its picture source changes (a viewer joins, an applet opens). The file needs
+        // rising timestamps, so a frame that would not be later than the last one carries on right after it.
+        long lastPts = -1, ptsShift;
+
+        // Set when writing failed: the recording is over, the stream is not.
+        public string? Failure { get; private set; }
         private void SendData(Span<byte> __data, ulong ts)
         {
             if (!running)
@@ -154,7 +159,14 @@ namespace NxRemotePlay.Client.Targets.FileOutput
                         // Account for the case where the user opens the home menu
                         var diffWithFirst = ((double)ts - firstTs) / 1E+6;
                         // Set the timestamp at the start of a new packet
-                        frame->pkt_dts = frame->pts = (long)((diffTs + diffWithFirst) * timebase_den);
+                        long pts = (long)((diffTs + diffWithFirst) * timebase_den) + ptsShift;
+                        if (pts <= lastPts)
+                        {
+                            long next = lastPts + (long)frame->nb_samples * timebase_den / StreamInfo.AudioSampleRate;
+                            ptsShift += next - pts;
+                            pts = next;
+                        }
+                        frame->pkt_dts = frame->pts = lastPts = pts;
                         // Account for the timestamp increments caused by sending multiple frames in a single SendData() call
                         diffTs += (frameFreeSpaceInSamples / StreamInfo.AudioChannels) / (double)StreamInfo.AudioSampleRate;
                     }
@@ -168,13 +180,10 @@ namespace NxRemotePlay.Client.Targets.FileOutput
                     int copySamples = Math.Min(source.Length / 2, targetLeft.Length);
 
                     // Manually resample from short to float
-                    sw.Restart();
                     if (UseSIMD)
                         AudioConversionSIMD(source, copySamples, targetLeft, targetRight);
                     else
                         AudioConversion(source, copySamples, targetLeft, targetRight);
-                    sw.Stop();
-                    Console.WriteLine(sw.Elapsed);
 
                     source = source.Slice(copySamples * 2);
 
@@ -284,8 +293,10 @@ namespace NxRemotePlay.Client.Targets.FileOutput
 
         protected override void SendDataImpl(PoolBuffer block, ulong ts)
         {
-            SendData(block.Span, ts);
-            block.Free();
+            // this runs on the stream's own thread: an error here must end the recording, never the stream
+            try { SendData(block.Span, ts); }
+            catch (Exception ex) { running = false; Failure = ex.Message; Program.LogError("recording", "sound: " + ex); }
+            finally { block.Free(); }
         }
 
         protected override void DisposeImpl()
@@ -338,7 +349,9 @@ namespace NxRemotePlay.Client.Targets.FileOutput
             running = true;
         }
 
-        long firstTs = -1;
+        long firstTs = -1, lastPts = -1, ptsShift;
+        public string? Failure { get; private set; }
+
         private void SendData(Span<byte> data, ulong ts)
         {
             if (!running)
@@ -365,7 +378,15 @@ namespace NxRemotePlay.Client.Targets.FileOutput
 
                     pkt->data = nal_data;
                     pkt->size = data.Length;
-                    pkt->dts = pkt->pts = ((long)ts - firstTs) * timebase_den / (long)1E+6;
+                    // rising timestamps across a restart of the console's clock, as in Mp4AudioTarget
+                    long pts = ((long)ts - firstTs) * timebase_den / (long)1E+6 + ptsShift;
+                    if (pts <= lastPts)
+                    {
+                        long next = lastPts + timebase_den / 60;
+                        ptsShift += next - pts;
+                        pts = next;
+                    }
+                    pkt->dts = pkt->pts = lastPts = pts;
                     pkt->stream_index = 0;
 
                     lock (crossTargetLock)
@@ -378,8 +399,9 @@ namespace NxRemotePlay.Client.Targets.FileOutput
 
         protected override void SendDataImpl(PoolBuffer block, ulong ts)
         {
-            SendData(block.Span, ts);
-            block.Free();
+            try { SendData(block.Span, ts); }
+            catch (Exception ex) { running = false; Failure = ex.Message; Program.LogError("recording", "video: " + ex); }
+            finally { block.Free(); }
         }
     }
 }

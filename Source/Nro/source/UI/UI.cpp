@@ -60,6 +60,9 @@ static ImVector<ImWchar> ImguiPrepareFontRange()
     ImFontGlyphRangesBuilder builder;
 
     builder.AddRanges(ImGui::GetIO().Fonts->GetGlyphRangesDefault());
+    // Punctuation that server announcements commonly use: dashes, curly quotes, bullet, ellipsis.
+    for (ImWchar c : {0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026})
+        builder.AddChar(c);
 
     Strings::IterateAllStringsForFontBuilding(&builder, [](void *ptr, std::string_view str) {
         ImFontGlyphRangesBuilder *builder = (ImFontGlyphRangesBuilder *)ptr;

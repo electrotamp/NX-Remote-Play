@@ -40,8 +40,9 @@ internal sealed class BrowserRtcHost : IAsyncDisposable
     internal bool IsActive => !reading.IsCompleted && !writing.IsCompleted && !cancel.IsCancellationRequested;
     internal bool HasParticipant { get { lock (gate) return viewers.Values.Any(viewer => viewer.Peer.Connection.connectionState == RTCPeerConnectionState.connected); } }
     internal int ParticipantCount { get { lock (gate) return viewers.Values.Count(viewer => viewer.Peer.Connection.connectionState == RTCPeerConnectionState.connected); } }
-    internal BrowserRtcHost(ClientWebSocket socket, RTCConfiguration configuration, CancellationToken lifetime, BridgeInputArbiter? controls = null, bool automaticControl = false, int mediaPort = 0, Func<System.Net.IPEndPoint?>? mappedCandidate = null, ViewerRegistry? registry = null)
+    internal BrowserRtcHost(ClientWebSocket socket, RTCConfiguration configuration, CancellationToken lifetime, BridgeInputArbiter? controls = null, bool automaticControl = false, int mediaPort = 0, Func<System.Net.IPEndPoint?>? mappedCandidate = null, ViewerRegistry? registry = null, ViewerVideo? video = null)
     {
+        this.video = video;
         this.socket = socket; this.configuration = configuration; cancel = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         ownsRegistry = registry is null;
         this.registry = registry ?? new ViewerRegistry(null, controls);
@@ -81,6 +82,8 @@ internal sealed class BrowserRtcHost : IAsyncDisposable
     }
     void Post(RtcEnvelope message) { if (!outgoing.Writer.TryWrite(message)) cancel.Cancel(); }
     internal void Publish(ReceivedPacket packet) { lock (gate) foreach (var viewer in viewers.Values) viewer.Peer.Publish(packet); }
+    internal void PublishCopy(uint source, ReceivedPacket packet, bool keyframe) { lock (gate) foreach (var viewer in viewers.Values) viewer.Peer.PublishCopy(source, packet, keyframe); }
+    readonly ViewerVideo? video;
     async Task Read()
     {
         byte[] bytes = new byte[40960];
@@ -104,15 +107,17 @@ internal sealed class BrowserRtcHost : IAsyncDisposable
                     if (message.Session.Length != 64 || message.Payload.Length > 32768) throw new IOException("Invalid browser offer.");
                     // A repeated offer for one session replaces only that session's viewer.
                     await ClearPeer(message.Session);
-                    var lease = registry.TryAcquire();
+                    var lease = registry.TryAcquire("Browser");
                     if (lease is null) { Post(new(message.Session, "close", "")); continue; }
                     // The fixed (router-mapped) media port can be bound once; later viewers use automatic ports.
                     bool first; lock (gate) first = viewers.Count == 0;
                     BrowserRtcPeer next;
-                    try { next = new BrowserRtcPeer(configuration, cancel.Token, lease.Controls, message.Session, first ? mediaPort : 0); }
+                    try { next = new BrowserRtcPeer(configuration, cancel.Token, lease.Controls, message.Session, first ? mediaPort : 0, lease); }
                     catch { await lease.DisposeAsync(); throw; }
+                    if (video is not null) next.Link = video.Rates.Add("browser", false);
                     lock (gate) viewers[message.Session] = new Viewer(next, lease);
                     string current = message.Session;
+                    lease.OnKick = () => { Post(new(current, "close", "")); _ = Task.Run(async () => { try { await ClearPeer(current); } catch (Exception) { } }); };
                     RtcFlowLog.Event(current, "offer", $"viewers={ParticipantCount} fixedMediaPort={(first ? mediaPort : 0)}");
                     next.Connection.onicecandidate += candidate =>
                     {
@@ -122,7 +127,11 @@ internal sealed class BrowserRtcHost : IAsyncDisposable
                             Post(new(current, "candidate", candidate.toJSON()));
                         }
                     };
-                    next.Connection.onconnectionstatechange += state => RtcFlowLog.Event(current, "connection_state", state.ToString());
+                    next.Connection.onconnectionstatechange += state =>
+                    {
+                        RtcFlowLog.Event(current, "connection_state", state.ToString());
+                        if (state == RTCPeerConnectionState.connected) KeyframeRequests.Request("browser viewer connected");
+                    };
                     next.Connection.oniceconnectionstatechange += state => RtcFlowLog.Event(current, "ice_state", state.ToString());
                     next.Connection.onicegatheringstatechange += state => RtcFlowLog.Event(current, "ice_gathering", state.ToString());
                     var accepted = next.Connection.setRemoteDescription(new RTCSessionDescriptionInit { type = RTCSdpType.offer, sdp = message.Payload });

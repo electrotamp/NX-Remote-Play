@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <cstddef>
 
+// Ends every rendezvous-server command so the server can refuse versions it no longer accepts
+#define NXRP_RENDEZVOUS_TAG " V=" NXRP_APP_VERSION
+
 // TCP hole-punch Connector for the NRO  - the C++ counterpart of the
 // phone app's PunchSession.kt, speaking the exact same proven protocol:
 //   UDP  PUNCHWAKE <id> <pw>  -> Rendezvous server (console picks it up on its next 30 s REFRESH)
@@ -55,6 +58,16 @@ bool SendInputState(bool touchActive, float touchX, float touchY, uint64_t butto
 
 // HOME on the console (stream menu): press, ~150 ms, release. No-op unless Connected.
 void SendHomeTap();
+
+// "Controller: Off" sends no pad packets. Turning it off lets go of held buttons and, on a console that
+// announced it, frees this Switch's player place; the next press with it on takes a place again.
+void SetControllerEnabled(bool enabled);
+
+// The name sent to a console that lists viewers by name (cleaned; empty = send none). Set before Connect.
+void SetViewerName(const std::string &name);
+
+// This Switch's device ID (16 bytes, Network/DeviceId.hpp), sent to a console that announced it. Set before Connect.
+void SetDeviceId(const uint8_t *id);
 
 // Stops the worker thread; call once at app shutdown. Safe if never connected.
 void Shutdown();

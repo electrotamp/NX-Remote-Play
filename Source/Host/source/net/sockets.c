@@ -639,19 +639,8 @@ s32 SocketTryRecv(int socket, void *buffer, u32 size)
     {
         if (g_bsdErrno == NX_EAGAIN)
         {
-            // svcSleepThread() takes nanoseconds - this was "2" (2ns, effectively no sleep
-            // at all) instead of the presumably-intended 1-2ms, turning every EAGAIN into
-            // an immediate retry. SocketRecevExact (the only caller) is only ever used to
-            // wait for the one-time handshake exchange, never in the per-frame streaming
-            // loop, so this cost
-            // nothing in bandwidth but meant any socket sitting in a real "waiting for the
-            // other side to send something" state - e.g. RelayMode.c's Relay_DoHandshake
-            // blocking indefinitely until a relay connector shows up - busy-looped calling
-            // bsdRecv as fast as IPC allowed, for the entire wait. With two such threads
-            // (video+audio) and a relay connector that might not show up for a long time
-            // (unlike LAN mode's near-instant local connect), this was a sustained IPC/CPU
-            // hog - the likely real cause of the hbmenu-adjacent hang/lockup this session,
-            // not capture.c or the hidplus timing fix (both reasonable cleanups, not this).
+            // Nothing waiting yet: 0, so a caller that waits for data sleeps itself instead of
+            // busy-looping on bsdRecv (an earlier 2 ns sleep here was a sustained IPC/CPU hog).
             return 0;
         }
         else

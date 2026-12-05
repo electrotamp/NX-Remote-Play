@@ -208,7 +208,8 @@ namespace NxRemotePlay.Client.Targets.Player
     {
         Task VideoConsumerTask = null!;
 
-        readonly Channel<(PoolBuffer, ulong)> videoBuffer = Channel.CreateBounded<(PoolBuffer, ulong)>(
+        // (picture, host timestamp, local arrival time in microseconds)
+        readonly Channel<(PoolBuffer, ulong, long)> videoBuffer = Channel.CreateBounded<(PoolBuffer, ulong, long)>(
             new BoundedChannelOptions(50)
             {
                 FullMode = BoundedChannelFullMode.DropOldest,
@@ -237,6 +238,32 @@ namespace NxRemotePlay.Client.Targets.Player
         // intact, so no artifacts) but its picture is thrown away instead of waiting for the next vsync; the queue drains in a few ms and the
         // normal one-frame-per-vsync pacing resumes with at most CatchUpBacklog packets of delay.
         const int CatchUpBacklog = 3;
+        // While smooth playback holds pictures, up to 80 ms of them queue legitimately (5 at 60 fps): only more is a backlog.
+        const int SmoothCatchUpBacklog = 8;
+
+        // Smooth playback (USB, Options.SmoothPlayback): each picture is decoded at arrival + the same adaptive delay the Android app
+        // and the network clients use (Sources/UdpmPlayout.cs: up to 80 ms, following up to 60 ms of variation), so the console's
+        // uneven frame spacing comes out even, one picture per refresh in order. The header timestamp over USB is the
+        // game's present time. Desktop 0366 tried a 25 ms cap that skipped the hold whenever pictures queued; this follows the phone.
+        readonly Sources.PresentationSchedule? smooth;
+        long heldUs, heldFrames, maxHeldUs;
+        static long NowUs() => Stopwatch.GetTimestamp() * 1_000_000 / Stopwatch.Frequency;
+        bool Smoothing => smooth is not null && Program.Options.SmoothPlayback;
+
+        async Task HoldUntil(long due)
+        {
+            long now = NowUs();
+            if (due <= now) return;
+            heldUs += due - now; heldFrames++;
+            maxHeldUs = Math.Max(maxHeldUs, due - now);
+            while (due - now > 1500)
+            {
+                await Task.Delay(TimeSpan.FromMicroseconds(due - now - 1000), Cancel).ConfigureAwait(false);
+                now = NowUs();
+            }
+            while (NowUs() < due) Thread.SpinWait(50);
+        }
+
         unsafe AVFrame* scratch;
         long catchUpFrames, loggedCatchUp, lastBacklogLog;
         int peakBacklog;
@@ -276,6 +303,14 @@ namespace NxRemotePlay.Client.Targets.Player
                 catch (Exception) { }
             }
             VideoFlowStats.Append(VideoFlowStats.TakeWindow());
+            if (smooth is not null)
+            {
+                VideoFlowStats.Append(Smoothing
+                    ? $"smooth playback: target {smooth.TargetDelayUs / 1000.0:F1} ms, {heldFrames} pictures held avg {(heldFrames == 0 ? 0 : heldUs / heldFrames / 1000.0):F1} ms max {maxHeldUs / 1000.0:F1} ms"
+                    : "smooth playback: off");
+                heldUs = heldFrames = maxHeldUs = 0;
+            }
+            if (Upscaling.UpscaleEngine.LogLine is { } upscaler) VideoFlowStats.Append(upscaler);
             loggedCatchUp = catchUpFrames;
             peakBacklog = 0;
         }
@@ -287,11 +322,21 @@ namespace NxRemotePlay.Client.Targets.Player
             var reader = videoBuffer.Reader;
             while (!Cancel.IsCancellationRequested)
             {
-                var (buf, ts) = await reader.ReadAsync(Cancel).ConfigureAwait(false);
+                var (buf, ts, arrivalUs) = await reader.ReadAsync(Cancel).ConfigureAwait(false);
                 bool success = false;
 
                 Interlocked.Decrement(ref Pending);
-
+                if (smooth is not null && ts != 0)
+                {
+                    // The schedule follows every picture so it is ready the moment the setting is turned on.
+                    long due = smooth.PresentAt((long)ts, arrivalUs);
+                    int queued = reader.CanCount ? reader.Count : 0;
+                    if (Smoothing && queued <= SmoothCatchUpBacklog)
+                    {
+                        try { await HoldUntil(due).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { buf.Free(); break; }
+                    }
+                }
                 // Try at most 5 times ( = 5 frames since we lock on the frame event)
                 for (int i = 0; i < 4; i++)
                 {
@@ -317,6 +362,7 @@ namespace NxRemotePlay.Client.Targets.Player
                     else if (res != 0)
                     {
                         Program.DebugLog($"avcodec_send_packet {res}");
+                        Bridge.KeyframeRequests.Request("decoder error");
                         break;
                     }
                     else
@@ -330,7 +376,7 @@ namespace NxRemotePlay.Client.Targets.Player
                 // channel drops when it overflows (DropOldest, 50), so after one long UI stall it stayed above CatchUpBacklog for ever: every picture
                 // was then decoded and thrown away and the desktop viewer showed a frozen frame while the stream kept running (seen 09:20, Pending 385).
                 int backlog = videoBuffer.Reader.CanCount ? videoBuffer.Reader.Count : Volatile.Read(ref Pending);
-                if (success && backlog > CatchUpBacklog) DiscardDecodedPicture();
+                if (success && backlog > (Smoothing ? SmoothCatchUpBacklog : CatchUpBacklog)) DiscardDecodedPicture();
                 NoteBacklog(backlog);
 
                 if (!success && log)
@@ -340,10 +386,16 @@ namespace NxRemotePlay.Client.Targets.Player
             }
         }
 
-        unsafe public DecodeH264Target()
+        // smoothUsb: this player shows a USB source, whose header timestamps are the game's present times (Options.SmoothPlayback).
+        unsafe public DecodeH264Target(bool smoothUsb = false)
         {
             packet = av_packet_alloc();
             log = Program.Options.Debug.Log;
+            if (smoothUsb)
+            {
+                smooth = new Sources.PresentationSchedule();
+                Bridge.TimerResolution.Begin();
+            }
         }
 
         unsafe ~DecodeH264Target()
@@ -383,7 +435,7 @@ namespace NxRemotePlay.Client.Targets.Player
             catch { /* ignore */ }
 
             FreeScratch();
-
+            if (smooth is not null) Bridge.TimerResolution.End();
             // Free any remaining buffers
             videoBuffer.Reader.ReadAllAsync()
                 .ToBlockingEnumerable()
@@ -418,7 +470,7 @@ namespace NxRemotePlay.Client.Targets.Player
             try
             {
                 // Free is called by the consumer thread...
-                _ = videoBuffer.Writer.WriteAsync((block, ts), Cancel);
+                _ = videoBuffer.Writer.WriteAsync((block, ts, NowUs()), Cancel);
                 Interlocked.Increment(ref Pending);
                 VideoFlowStats.Arrived();
             }

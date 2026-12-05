@@ -164,6 +164,20 @@ public class RendezvousServer
 		}
 	}
 
+	// Which client versions may use the server; the standalone server loads it from accepted-versions.txt.
+	public VersionGate Versions
+	{
+		get => _versions;
+		set { _versions = value; if (_direct is not null) _direct.Versions = value; }
+	}
+	VersionGate _versions = VersionGate.AcceptAll;
+
+	// What the apps' banner shows; the standalone server loads it from announcements.txt.
+	public Announcements Announced { get; set; } = Announcements.None;
+
+	// A text command plus its " V=<version>" tag; the commands themselves stay under 64 bytes.
+	const int MaxTaggedDatagram = 96;
+
 	readonly UdpMediaRendezvous _udpMedia = new();
 	void HandleDatagram(byte[] buffer, IPEndPoint from)
 	{
@@ -182,6 +196,18 @@ public class RendezvousServer
 			if (reply is not null) _socket!.Send(reply,from);
 			return;
 		}
+		if (buffer.Length > MaxTaggedDatagram) return;
+		var (command, version) = VersionGate.Split(Encoding.UTF8.GetString(buffer).TrimEnd('\0', '\r', '\n'));
+		if (!Versions.Accepts(version))
+		{
+			if (_probeLimiter.Allow(from.Address))
+			{
+				Log?.Invoke($"{FirstWord(command)} from {from} refused - version {version ?? "not reported"} is not accepted");
+				Send(from, VersionGate.Rejection);
+			}
+			return;
+		}
+		buffer = Encoding.UTF8.GetBytes(command);
 		if (_ownership is null)
 		{
 			HandleLegacyDatagram(buffer, from);
@@ -478,9 +504,29 @@ public class RendezvousServer
 			client.NoDelay = true;
 
 			using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-			string? line = await ReadLine(stream, readCts.Token).ConfigureAwait(false);
-			if (line is null || observed is null)
+			string? tagged = await ReadLine(stream, readCts.Token).ConfigureAwait(false);
+			if (tagged is null || observed is null)
 			{
+				client.Dispose();
+				return;
+			}
+			var (line, version) = VersionGate.Split(tagged);
+			var request = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+			if (request.Length == 2 && request[0] == Announcements.Command)
+			{
+				// Answered for refused versions too: that is how an outdated app learns it has to update.
+				string reply = !_probeLimiter.Allow(observed.Address) ? "ERR BUSY"
+					: !Announcements.Apps.Contains(request[1]) ? "ERR BADCMD"
+					: Announced.Reply(request[1], version, Versions.Accepts(version));
+				await WriteLine(stream, reply).ConfigureAwait(false);
+				client.Dispose();
+				return;
+			}
+			if (!Versions.Accepts(version))
+			{
+				if (_probeLimiter.Allow(observed.Address))
+					Log?.Invoke($"[{remote}] {FirstWord(line)} refused - version {version ?? "not reported"} is not accepted");
+				await WriteLine(stream, VersionGate.Rejection).ConfigureAwait(false);
 				client.Dispose();
 				return;
 			}
@@ -745,6 +791,13 @@ public class RendezvousServer
 	{
 		if (!_sessions.TryGetValue(id, out var session)) return null;
 		return string.IsNullOrEmpty(session.Password) ? null : session.Password;
+	}
+
+	static string FirstWord(string command)
+	{
+		int space = command.IndexOf(' ');
+		string word = space < 0 ? command : command[..space];
+		return word.Length is > 0 and <= 20 ? word : "message";
 	}
 
 	static bool CredentialsMatch(RendezvousSession session, string password)

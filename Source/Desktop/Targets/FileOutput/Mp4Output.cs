@@ -16,13 +16,19 @@ namespace NxRemotePlay.Client.Targets.FileOutput
 
         internal Mp4VideoTarget? VideoTarget;
         internal Mp4AudioTarget? AudioTarget;
+        // records the picture as shown; used in place of VideoTarget (the received stream copied unchanged)
+        internal Mp4ShownVideoTarget? ShownTarget;
 
-        public Mp4Output(string filename, Mp4VideoTarget? vTarget, Mp4AudioTarget? aTarget)
+        public Mp4Output(string filename, Mp4VideoTarget? vTarget, Mp4AudioTarget? aTarget, Mp4ShownVideoTarget? shownTarget = null)
         {
+            ShownTarget = shownTarget;
             VideoTarget = vTarget;
             AudioTarget = aTarget;
             Filename = filename;
         }
+
+        // why the recording stopped writing, when it did
+        public string? Failure => ShownTarget?.Failure ?? VideoTarget?.Failure ?? AudioTarget?.Failure;
 
         public void Start()
         {
@@ -36,7 +42,14 @@ namespace NxRemotePlay.Client.Targets.FileOutput
 
             StreamsSyncObject sync = new();
 
-            if (VideoTarget is not null)
+            if (ShownTarget is not null)
+            {
+                VStream = avformat_new_stream(OutCtx, null);
+                if (VStream == null) throw new Exception("Couldn't allocate video stream");
+
+                ShownTarget.OpenEncoder(OutCtx, sync, 0);
+            }
+            else if (VideoTarget is not null)
             {
                 VStream = avformat_new_stream(OutCtx, avcodec_find_encoder(AVCodecID.AV_CODEC_ID_H264));
                 if (VStream == null) throw new Exception("Couldn't allocate video stream");
@@ -48,7 +61,7 @@ namespace NxRemotePlay.Client.Targets.FileOutput
             {
                 AStream = avformat_new_stream(OutCtx, null);
                 if (AStream == null) throw new Exception("Couldn't allocate audio stream");
-                AStream->id = VideoTarget == null ? 0 : 1;
+                AStream->id = VideoTarget == null && ShownTarget == null ? 0 : 1;
 
                 AudioTarget.OpenEncoder(OutCtx, sync, AStream->id);
             }
@@ -79,6 +92,7 @@ namespace NxRemotePlay.Client.Targets.FileOutput
             {
                 AudioTarget?.Stop();
                 VideoTarget?.Stop();
+                ShownTarget?.Stop();
 
                 Program.DebugLog("Finalizing recording file...");
                 av_write_trailer(OutCtx);
@@ -86,6 +100,9 @@ namespace NxRemotePlay.Client.Targets.FileOutput
                 Running = false;
                 AudioTarget?.Dispose();
             }
+
+            else
+                ShownTarget?.Stop();   // Start failed part-way
 
             DisposeNativeResources();
         }

@@ -53,7 +53,9 @@ internal sealed class UsbPacketReader
     {
         await Exact(headerBytes).ConfigureAwait(false);
         var header = MemoryMarshal.Read<PacketHeader>(headerBytes);
-        bool owner = header.Magic == UsbOwnerProtocol.ResponseMagic || header.Magic == UsbDelegationProtocol.ResponseMagic || header.Magic == UsbEnrollmentProtocol.ResponseMagic;
+        // Fixed 64-byte control replies: owner, delegation, enrollment and the bitrate report (capability bit 256).
+        bool owner = header.Magic == UsbOwnerProtocol.ResponseMagic || header.Magic == UsbDelegationProtocol.ResponseMagic || header.Magic == UsbEnrollmentProtocol.ResponseMagic ||
+            header.Magic == UsbStreamingSource.RateReportMagic;
         if ((header.Magic != PacketHeader.MagicResponse && !owner) ||
             header.DataSize < 0 || header.DataSize > StreamInfo.MaxPayloadSize ||
             (owner && header.DataSize != 64))

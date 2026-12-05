@@ -7,7 +7,7 @@ include $(dir $(abspath $(lastword $(MAKEFILE_LIST))))/../../libraries/config/te
 
 ATMOSPHERE_SYSTEM_MODULE_TARGETS := nsp
 
-export LIBS += -lopus
+export LIBS += -lopus -lmbedcrypto
 
 # Keep unused-parameter, sign-compare and expansion-to-defined visible as warnings rather
 # than errors under stratosphere.mk's -Wextra -Werror.

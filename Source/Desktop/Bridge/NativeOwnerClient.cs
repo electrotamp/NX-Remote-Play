@@ -15,6 +15,7 @@ internal sealed class NativeOwnerClient : IBridgeOwnerClient
     readonly Uri address;
     readonly Func<byte[], CancellationToken, Task<byte[]>> sign;
     public string ServerHost => address.Host;
+    public TimeSpan ClockTolerance => TimeSpan.FromSeconds(60);   // the reply carries only absolute times, so this computer's clock cannot be checked against the server's
     internal static Uri ParseAddress(string value)
     {
         if (!Uri.TryCreate("tcp://" + value.Trim(), UriKind.Absolute, out var uri) || uri.Port is < 1 or > 65535 || uri.AbsolutePath != "/" || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 || Uri.CheckHostName(uri.Host) == UriHostNameType.Unknown)
@@ -26,7 +27,7 @@ internal sealed class NativeOwnerClient : IBridgeOwnerClient
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel); timeout.CancelAfter(5000);
         using var client = new TcpClient { NoDelay = true }; await client.ConnectAsync(address.Host, address.Port, timeout.Token);
-        var stream = client.GetStream(); await stream.WriteAsync(Encoding.ASCII.GetBytes("BRIDGEOWNER1\n"), timeout.Token);
+        var stream = client.GetStream(); await stream.WriteAsync(Encoding.ASCII.GetBytes("BRIDGEOWNER1" + Core.UpdateCheck.RendezvousTag + "\n"), timeout.Token);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(request, BridgeJson.Default.NativeOwnerRequest);
         if (bytes.Length is < 1 or > 4096) throw new IOException("Owner request too large.");
         var header = new byte[4]; BinaryPrimitives.WriteInt32BigEndian(header, bytes.Length);
@@ -56,7 +57,7 @@ internal sealed class NativeOwnerClient : IBridgeOwnerClient
         var reply = await Send(new("challenge", Challenge: request), cancel);
         var challenge = reply.Challenge ?? throw new IOException("Missing owner challenge.");
         if (reply.Route is not null) throw new IOException("Unexpected owner route.");
-        BridgeSignalingClient.ValidateChallenge(challenge, request);
+        BridgeSignalingClient.ValidateChallenge(challenge, request, default, ClockTolerance);
         await Verify(reply, challenge.Request, challenge.Request.Generation, challenge.ExpiresAt, cancel); return challenge;
     }
     public async Task<BridgeRouteReply> Apply(BridgeProofRequest request, CancellationToken cancel)

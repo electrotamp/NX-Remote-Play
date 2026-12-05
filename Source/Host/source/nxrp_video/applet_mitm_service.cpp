@@ -297,8 +297,8 @@ void GameBinderTransaction(const sm::MitmProcessInfo &ci, s32 session_id, u32 co
     const u32 per = (code < 16) ? (g_txn_per_code[code].fetch_add(1) + 1) : 0;
     g_stats.txns.store(total, std::memory_order_relaxed);
 
-    /* first 3 of each code, then a heartbeat every 600 transactions */
-    if (per <= 3 || (total % 600) == 0)
+    /* first 3 of each code; the heartbeat every 600 transactions only in development builds (NXRP_DEV_LOG) */
+    if (per <= 3 || (NXRP_DEV_LOG != 0 && (total % 600) == 0))
     {
         LogLine("*** binder txn #%u  program=%016llx  session=%d  code=%u(%s) x%u  flags=0x%x  in=%zu out=%zu", total,
                 static_cast<unsigned long long>(ci.program_id.value), session_id, code, TxnName(code), per, flags,

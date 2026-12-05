@@ -66,6 +66,7 @@ s32 SocketRecv(int socket, void *buffer, u32 size);
 // Immediate nonblocking poll, without handshake retry yielding on EAGAIN.
 s32 SocketTryRecv(int socket, void *buffer, u32 size);
 
+
 bool SocketMakeNonBlocking(int socket);
 
 int SocketNativeErrno();

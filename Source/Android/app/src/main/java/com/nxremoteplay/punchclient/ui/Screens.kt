@@ -29,26 +29,44 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.nxremoteplay.punchclient.Announcements
 import com.nxremoteplay.punchclient.BuildConfig
 import com.nxremoteplay.punchclient.ConnectState
 import com.nxremoteplay.punchclient.Prefs
 import com.nxremoteplay.punchclient.PunchSession
 import com.nxremoteplay.punchclient.R
 import com.nxremoteplay.punchclient.UpdateCheck
+import com.nxremoteplay.punchclient.ViewerName
 
 // Home, Join and Settings drive PunchSession. Header and footer overlay the full canvas;
 // panels center against the canvas height and scale by screenHeightDp / 720.
@@ -66,6 +84,8 @@ object DesignCanvas {
 }
 
 val LocalCanvasScale = compositionLocalOf { 1f }
+// The drawable width in canvas units (wider than DesignCanvas.Width on most phones).
+val LocalCanvasWidth = compositionLocalOf { DesignCanvas.Width }
 
 val Float.cv: Dp
     @Composable get() = (this * LocalCanvasScale.current).dp
@@ -99,6 +119,7 @@ fun RemoteLinkApp(session: PunchSession) {
         var page by remember { mutableStateOf(Page.Home) }
         val state by session.state.collectAsState()
         val serverOnline by session.serverOnline.collectAsState()
+        val announcement by session.announcement.collectAsState()
 
         // The player appears exactly while a direct connection is up; when it ends/drops the
         // user lands back on Join with the reason shown there.
@@ -167,8 +188,21 @@ fun RemoteLinkApp(session: PunchSession) {
                 Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)) {
                     val canvasScale = maxHeight / DesignCanvas.Height.dp
 
-                    CompositionLocalProvider(LocalCanvasScale provides canvasScale) {
-                        Box(Modifier.fillMaxSize()) {
+                    // The page moves up while a keyboard would cover the text box being typed in.
+                    val lift = remember { KeyboardLift() }
+                    val keyboardHeight =
+                        maxOf(WindowInsets.ime.getBottom(LocalDensity.current), lift.padHeight)
+                    val windowHeight = LocalView.current.rootView.height
+                    val gap = with(LocalDensity.current) { 16f.cv.roundToPx() }
+                    val pageOffset =
+                        if (keyboardHeight == 0 || lift.fieldBottom == 0) 0
+                        else (lift.fieldBottom + gap - (windowHeight - keyboardHeight)).coerceAtLeast(0)
+                    SideEffect { lift.offset = pageOffset }
+                    CompositionLocalProvider(
+                        LocalCanvasScale provides canvasScale,
+                        LocalCanvasWidth provides maxWidth / canvasScale.dp,
+                        LocalKeyboardLift provides lift) {
+                        Box(Modifier.fillMaxSize().offset { IntOffset(0, -pageOffset) }) {
                             when (page) {
                                 Page.Home -> HomeContent(onConnectClick = { page = Page.Join })
                                 Page.Join -> JoinContent(session)
@@ -190,6 +224,7 @@ fun RemoteLinkApp(session: PunchSession) {
                                     Modifier.align(Alignment.BottomStart),
                                     showSettingsButton = page == Page.Home,
                                     serverOnline = serverOnline,
+                                    announcement = announcement,
                                     onSettingsClick = { page = Page.Settings },
                                 )
                             }
@@ -223,6 +258,9 @@ private fun DrawScope.drawGlowCircle(center: Offset, radius: Float, color: Color
 }
 
 private const val ScreenEdgeX = 40f
+// Room the footer's "Server online" status takes from the right screen edge, in canvas units.
+private const val FooterStatusWidth = 270f
+private const val JoinPanelMaxWidth = 1200f
 private const val ScreenEdgeY = 28f
 
 @Composable
@@ -274,6 +312,7 @@ private fun BottomBar(
     modifier: Modifier = Modifier,
     showSettingsButton: Boolean,
     serverOnline: Boolean?,
+    announcement: String,
     onSettingsClick: () -> Unit
 ) {
     Row(
@@ -297,7 +336,10 @@ private fun BottomBar(
                     fontSize = 36f.cvSp)
             }
         }
-        Spacer(Modifier.weight(1f))
+        // The server's announcements scroll in whatever space the Settings button and the status leave (home screen only).
+        Box(Modifier.weight(1f).padding(horizontal = 24f.cv)) {
+            if (showSettingsButton && announcement.isNotEmpty()) AnnouncementBanner(announcement)
+        }
         Box(
             Modifier.size(16f.cv)
                 .clip(CircleShape)
@@ -318,6 +360,54 @@ private fun BottomBar(
             fontFamily = Baloo2,
             fontWeight = FontWeight.SemiBold,
             fontSize = 30f.cvSp)
+    }
+}
+
+// Centred and still when it fits; otherwise scrolls right to left without end, about two letter heights per second.
+// Colour marks ({red}...{/}) colour parts of the text (Announcements.segments).
+@Composable
+private fun AnnouncementBanner(text: String) {
+    val style =
+        TextStyle(
+            color = RemoteLinkColors.TextSubtle,
+            fontFamily = Baloo2,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 26f.cvSp)
+    val styled =
+        remember(text) {
+            buildAnnotatedString {
+                for ((part, rgb) in Announcements.segments(text)) {
+                    if (rgb == null) append(part)
+                    else withStyle(SpanStyle(color = Color(0xFF000000 or rgb))) { append(part) }
+                }
+            }
+        }
+    val measurer = rememberTextMeasurer()
+    val layout = remember(styled, style) { measurer.measure(styled, style, maxLines = 1, softWrap = false) }
+    BoxWithConstraints(Modifier.fillMaxWidth().height(42f.cv).clipToBounds()) {
+        val scrolls = layout.size.width > constraints.maxWidth
+        var seconds by remember { mutableFloatStateOf(0f) }
+        // The clock runs only while the text is too long to fit; a still banner costs no frames.
+        if (scrolls)
+            LaunchedEffect(Unit) {
+                val start = withFrameNanos { it }
+                while (true) withFrameNanos { seconds = (it - start) / 1e9f }
+            }
+        Canvas(Modifier.fillMaxSize()) {
+            val width = layout.size.width.toFloat()
+            val height = layout.size.height.toFloat()
+            val top = (size.height - height) / 2
+            if (!scrolls) {
+                drawText(layout, topLeft = Offset((size.width - width) / 2, top))
+                return@Canvas
+            }
+            val period = width + height * 3f
+            var x = -((seconds * height * 2.2f) % period)
+            while (x < size.width) {
+                drawText(layout, topLeft = Offset(x, top))
+                x += period
+            }
+        }
     }
 }
 
@@ -382,120 +472,326 @@ private fun JoinContent(session: PunchSession) {
     // Pre-fill the last connection attempt for convenient reconnecting.
     var sessionId by remember { mutableStateOf(Prefs.getLastSessionId(context)) }
     var password by remember { mutableStateOf(Prefs.getLastSessionPassword(context)) }
+    var favorites by remember { mutableStateOf(Prefs.getFavorites(context)) }
+    var naming by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
     // Remembered details complete: start on Join; otherwise on the Session ID field.
     val startOnJoin = remember { sessionId.length == 5 && password.length == 5 }
     val state by session.state.collectAsState()
     val status by session.status.collectAsState()
+    val busy = state is ConnectState.Requesting || state is ConnectState.Punching
+    val complete = sessionId.length == 5 && password.length == 5
 
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        // Join panel: 986 wide, 371 as a floor (heightIn, never a hard height - Compose's real
-        // text metrics run taller than ImGui's), 20-unit mandatory content padding.
-        Column(
-            Modifier.width(DesignCanvas.Panel.Width.cv)
-                .heightIn(min = 371f.cv)
+    fun join(id: String, pass: String) {
+        val server = Prefs.parseServerAddress(Prefs.getServerAddress(context))
+        if (server == null) {
+            localError = "The server address in Settings isn't valid (expected host:port)."
+            return
+        }
+        localError = null
+        Prefs.setLastSession(context, id, pass)
+        session.connect(server.first, server.second, id, pass, Prefs.getForceCellular(context))
+    }
+
+    val idFocus = remember { FocusRequester() }
+    val saveFocus = remember { FocusRequester() }
+    val joinFocus = remember { FocusRequester() }
+    val passwordLink = remember { FieldLink() }
+    val softKeyboard = LocalSoftwareKeyboardController.current
+    // The panel keeps its design size and stays clear of the header (back button and title, which
+    // it always lines up under). The footer's "Server online" sits in the bottom-right corner and
+    // only needs room when the panel reaches over it, as on a 16:9 screen. Only a screen too
+    // small even for that shrinks the panel, as a whole.
+    // Wide phones get a wider panel (up to JoinPanelMaxWidth) that still ends short of the
+    // footer's status, so it can use the full height; the two columns share the extra width.
+    val canvasWidth = LocalCanvasWidth.current
+    val panelWidth =
+        (canvasWidth - 2 * FooterStatusWidth).coerceIn(DesignCanvas.Panel.Width, JoinPanelMaxWidth)
+    val leftWidth = maxOf(470f, (panelWidth - 2 * DesignCanvas.Panel.ContentPadding - 24f) * 0.55f)
+    val footerUnderPanel = (canvasWidth - panelWidth) / 2f < FooterStatusWidth - 1f
+    Box(
+        Modifier.fillMaxSize()
+            .padding(
+                start = 20f.cv,
+                end = 20f.cv,
+                top = 84f.cv,
+                bottom = if (footerUnderPanel) 76f.cv else 12f.cv),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            Modifier.shrinkToFit()
+                .width(panelWidth.cv)
+                .heightIn(min = 420f.cv)
                 .clip(RoundedCornerShape(28f.cv))
                 .background(RemoteLinkColors.PanelBg)
                 .border(1f.cv, RemoteLinkColors.PanelBorder, RoundedCornerShape(28f.cv))
-                .verticalScroll(rememberScrollState())
                 .padding(DesignCanvas.Panel.ContentPadding.cv),
-            horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalArrangement = Arrangement.spacedBy(24f.cv),
         ) {
-            Text(
-                "Join A Switch",
-                color = RemoteLinkColors.TextPrimary,
-                fontFamily = Baloo2,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = 60f.cvSp)
-            Spacer(Modifier.height(8f.cv))
-            Text(
-                "Enter the Session ID and Password shown on the Switch's Host screen.",
-                color = RemoteLinkColors.TextSubtle,
-                fontFamily = Baloo2,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 32f.cvSp,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(24f.cv))
-
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24f.cv)) {
-                LabeledField(
-                    "SESSION ID",
-                    sessionId,
-                    { sessionId = it.uppercase().take(5) },
-                    Modifier.weight(1f),
-                    if (startOnJoin) Modifier else Modifier.initialFocus())
-                LabeledField(
-                    "PASSWORD",
-                    password,
-                    { password = it.uppercase().take(5) },
-                    Modifier.weight(1f))
-            }
-
-            Spacer(Modifier.height(24f.cv))
-
-            val busy = state is ConnectState.Requesting || state is ConnectState.Punching
-            Button(
-                onClick = {
-                    val server = Prefs.parseServerAddress(Prefs.getServerAddress(context))
-                    if (server == null) {
-                        localError =
-                            "The server address in Settings isn't valid (expected host:port)."
-                        return@Button
-                    }
-                    localError = null
-                    Prefs.setLastSession(context, sessionId, password)
-                    session.connect(
-                        server.first,
-                        server.second,
-                        sessionId,
-                        password,
-                        Prefs.getForceCellular(context))
-                },
-                enabled = !busy && sessionId.length == 5 && password.length == 5,
-                modifier =
-                    Modifier.fillMaxWidth()
-                        .heightIn(min = 66f.cv)
-                        .then(if (startOnJoin) Modifier.initialFocus() else Modifier)
-                        .focusRing(RoundedCornerShape(32f.cv)),
-                shape = RoundedCornerShape(32f.cv),
-                colors =
-                    ButtonDefaults.buttonColors(
-                        containerColor = RemoteLinkColors.ButtonBlue, contentColor = Color.White),
-                contentPadding = PaddingValues(0.dp),
+            Column(
+                Modifier.width(leftWidth.cv),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    if (busy) "Connecting..." else "Join",
-                    color = Color.White,
+                    "Join A Switch",
+                    color = RemoteLinkColors.TextPrimary,
                     fontFamily = Baloo2,
                     fontWeight = FontWeight.ExtraBold,
-                    fontSize = 32f.cvSp)
-            }
-
-            val statusText: String? =
-                localError
-                    ?: when (val s = state) {
-                        is ConnectState.Idle -> null
-                        is ConnectState.Requesting -> status.ifBlank { "Contacting the server..." }
-                        is ConnectState.Punching -> "Opening a direct connection..."
-                        is ConnectState.Connected -> "Connected."
-                        is ConnectState.Ended -> s.message
-                        is ConnectState.Error -> s.message
-                    }
-            if (statusText != null) {
-                Spacer(Modifier.height(12f.cv))
+                    fontSize = 62f.cvSp)
+                Spacer(Modifier.height(8f.cv))
+                val statusText: String? =
+                    localError
+                        ?: when (val s = state) {
+                            is ConnectState.Idle -> null
+                            is ConnectState.Requesting -> status.ifBlank { "Contacting the server..." }
+                            is ConnectState.Punching -> "Opening a direct connection..."
+                            is ConnectState.Connected -> "Connected."
+                            is ConnectState.Ended -> s.message
+                            is ConnectState.Error -> s.message
+                        }
+                // The instructions make way for the connection status, in the same two lines so
+                // the panel never changes size.
+                val error = localError != null || state is ConnectState.Error || state is ConnectState.Ended
                 Text(
-                    statusText,
-                    color =
-                        if (localError != null ||
-                            state is ConnectState.Error ||
-                            state is ConnectState.Ended)
-                            Color(0xFFFF8080)
-                        else RemoteLinkColors.TextSubtle,
+                    statusText ?: "Enter the Session ID and Password shown on the Switch's Host screen.",
+                    color = if (statusText != null && error) Color(0xFFFF8080) else RemoteLinkColors.TextSubtle,
                     fontFamily = Baloo2,
+                    fontWeight = FontWeight.SemiBold,
                     fontSize = 28f.cvSp,
                     textAlign = TextAlign.Center,
+                    minLines = 2,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                Spacer(Modifier.height(24f.cv))
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16f.cv)) {
+                    // A full Session ID moves on to the Password with the same keyboard; a full
+                    // Password closes the keyboard on Join.
+                    LabeledField(
+                        "SESSION ID",
+                        sessionId,
+                        { sessionId = it.uppercase().take(5) },
+                        Modifier.weight(1f),
+                        Modifier.focusRequester(idFocus)
+                            .then(if (startOnJoin) Modifier else Modifier.initialFocus()),
+                        onFull = { mode -> passwordLink.open(mode) })
+                    LabeledField(
+                        "PASSWORD",
+                        password,
+                        { password = it.uppercase().take(5) },
+                        Modifier.weight(1f),
+                        link = passwordLink,
+                        onFull = {
+                            softKeyboard?.hide()
+                            runCatching { joinFocus.requestFocus() }
+                        })
+                }
+
+                Spacer(Modifier.height(24f.cv))
+                Button(
+                    onClick = { join(sessionId, password) },
+                    enabled = !busy && complete,
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .heightIn(min = 76f.cv)
+                            .focusRequester(joinFocus)
+                            .then(if (startOnJoin) Modifier.initialFocus() else Modifier)
+                            .focusRing(RoundedCornerShape(38f.cv)),
+                    shape = RoundedCornerShape(38f.cv),
+                    colors =
+                        ButtonDefaults.buttonColors(
+                            containerColor = RemoteLinkColors.ButtonBlue,
+                            contentColor = Color.White),
+                    contentPadding = PaddingValues(0.dp),
+                ) {
+                    Text(
+                        if (busy) "Connecting..." else "Join",
+                        color = Color.White,
+                        fontFamily = Baloo2,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 36f.cvSp)
+                }
+                Spacer(Modifier.height(14f.cv))
+                Button(
+                    onClick = { naming = true },
+                    enabled = complete,
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .heightIn(min = 60f.cv)
+                            .focusRequester(saveFocus)
+                            .focusRing(RoundedCornerShape(30f.cv)),
+                    shape = RoundedCornerShape(30f.cv),
+                    colors =
+                        ButtonDefaults.buttonColors(
+                            containerColor = RemoteLinkColors.SettingsRowBg,
+                            contentColor = RemoteLinkColors.TextPrimary),
+                    contentPadding = PaddingValues(0.dp),
+                ) {
+                    Text(
+                        "Save as favorite",
+                        fontFamily = Baloo2,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 30f.cvSp)
+                }
+            }
+
+            FavoritesColumn(
+                favorites,
+                enabled = !busy,
+                onPick = { favorite ->
+                    sessionId = favorite.id
+                    password = favorite.password
+                    join(favorite.id, favorite.password)
+                },
+                onRemove = { favorite ->
+                    favorites = favorites - favorite
+                    Prefs.setFavorites(context, favorites)
+                },
+                // With the last favorite gone, focus goes back to the left column.
+                emptyFocus = if (complete) saveFocus else idFocus,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+
+    if (naming) {
+        val id = sessionId.trim().uppercase()
+        val pass = password.trim().uppercase()
+        NameDialog(
+            title = "Favorite name",
+            initial = favorites.find { it.id == id }?.name?.takeIf { it != id } ?: "",
+            maxLen = ViewerName.MAX_CHARS,
+            placeholder = "A name, for example Living room",
+            onSave = { name ->
+                favorites = Prefs.withFavorite(favorites, name, id, pass)
+                Prefs.setFavorites(context, favorites)
+                naming = false
+            },
+            onDismiss = { naming = false },
+        )
+    }
+}
+
+// Lays the content out at its full size, then scales it down as a whole (never up) to fit the
+// space it is given. Touch and focus follow the scaled picture.
+private fun Modifier.shrinkToFit(): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(Constraints())
+    val scale =
+        if (placeable.width == 0 || placeable.height == 0) 1f
+        else
+            minOf(
+                1f,
+                constraints.maxWidth.toFloat() / placeable.width,
+                constraints.maxHeight.toFloat() / placeable.height)
+    val width = (placeable.width * scale).roundToInt()
+    val height = (placeable.height * scale).roundToInt()
+    layout(width, height) {
+        placeable.placeWithLayer((width - placeable.width) / 2, (height - placeable.height) / 2) {
+            scaleX = scale
+            scaleY = scale
+        }
+    }
+}
+
+// Saved consoles: five rows in view, the rest scroll (touch, or D-pad focus moving past the edge).
+// Choosing a row joins at once; x removes it.
+private const val FavoriteRowsShown = 5
+
+@Composable
+private fun FavoritesColumn(
+    favorites: List<Prefs.Favorite>,
+    enabled: Boolean,
+    onPick: (Prefs.Favorite) -> Unit,
+    onRemove: (Prefs.Favorite) -> Unit,
+    emptyFocus: FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    // A removed row would take the focus with it. Move it first to the x of the row that takes its
+    // place (or the one above, or the left column when none is left), so a controller user is
+    // never left with nothing selected.
+    val removeFocus = remember { mutableMapOf<String, FocusRequester>() }
+    fun remove(favorite: Prefs.Favorite) {
+        val index = favorites.indexOf(favorite)
+        val next = favorites.getOrNull(index + 1) ?: favorites.getOrNull(index - 1)
+        runCatching { (next?.let { removeFocus[it.id] } ?: emptyFocus).requestFocus() }
+        removeFocus.remove(favorite.id)
+        onRemove(favorite)
+    }
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            if (favorites.size > FavoriteRowsShown) "FAVORITES (${favorites.size})" else "FAVORITES",
+            color = RemoteLinkColors.TextMuted,
+            fontFamily = Baloo2,
+            fontWeight = FontWeight.ExtraBold,
+            fontSize = 30f.cvSp)
+        Spacer(Modifier.height(12f.cv))
+        if (favorites.isEmpty()) {
+            Spacer(Modifier.height(20f.cv))
+            Text(
+                "No favorites yet. Fill in a Session ID and Password, then choose Save as favorite.",
+                color = RemoteLinkColors.TextMuted,
+                fontFamily = Baloo2,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 26f.cvSp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 12f.cv),
+            )
+            return@Column
+        }
+        val rowHeight = 68f
+        Column(
+            Modifier.fillMaxWidth()
+                .height((FavoriteRowsShown * rowHeight + (FavoriteRowsShown - 1) * 8f).cv)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8f.cv),
+        ) {
+            favorites.forEach { favorite ->
+                key(favorite.id) {
+                    Row(
+                        Modifier.fillMaxWidth().height(rowHeight.cv),
+                        horizontalArrangement = Arrangement.spacedBy(8f.cv)) {
+                            val shape = RoundedCornerShape(20f.cv)
+                            Box(
+                                Modifier.weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(shape)
+                                    .background(RemoteLinkColors.SettingsRowBg)
+                                    .border(1f.cv, RemoteLinkColors.PanelBorder, shape)
+                                    .navClickable(shape) { if (enabled) onPick(favorite) }
+                                    .padding(horizontal = 12f.cv),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    if (favorite.name == favorite.id) favorite.id
+                                    else favorite.name + "  ·  " + favorite.id,
+                                    color = RemoteLinkColors.TextPrimary,
+                                    fontFamily = Baloo2,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 30f.cvSp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                Modifier.width(68f.cv)
+                                    .fillMaxHeight()
+                                    .clip(shape)
+                                    .background(RemoteLinkColors.SettingsRowBg)
+                                    .border(1f.cv, RemoteLinkColors.PanelBorder, shape)
+                                    .focusRequester(removeFocus.getOrPut(favorite.id) { FocusRequester() })
+                                    .navClickable(shape) { remove(favorite) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "×",
+                                    color = RemoteLinkColors.TextPrimary,
+                                    fontFamily = Baloo2,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 34f.cvSp)
+                            }
+                        }
+                }
             }
         }
     }
@@ -507,7 +803,9 @@ private fun LabeledField(
     value: String,
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
-    fieldModifier: Modifier = Modifier
+    fieldModifier: Modifier = Modifier,
+    link: FieldLink? = null,
+    onFull: ((KbMode?) -> Unit)? = null,
 ) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
@@ -524,7 +822,9 @@ private fun LabeledField(
             modifier = fieldModifier,
             title = if (label == "SESSION ID") "Session ID" else "Password",
             kind = KbKind.Code,
-            maxLen = 5)
+            maxLen = 5,
+            link = link,
+            onFull = onFull)
     }
 }
 
@@ -648,10 +948,16 @@ private fun PlayerContent(session: PunchSession, onExit: () -> Unit) {
         // Floating hamburger: Home, Controller options, Exit. Stays when the touch controls are
         // hidden.
         StreamMenu(
-            controller = controller, onHome = { session.sendHomeTap() }, exitLabel = "Exit") {
+            controller = controller,
+            onHome = { session.sendHomeTap() },
+            exitLabel = "Exit",
+            onExit = {
                 session.reset()
                 onExit()
-            }
+            },
+            controllerOn = session.controllerEnabled,
+            onControllerChange = { session.controllerEnabled = it },
+        )
     }
 }
 

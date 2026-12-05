@@ -29,7 +29,10 @@ Result UsbStreamingInitialize()
     return usbSerialInitialize(&info);
 }
 
-
+void UsbStreamingExit()
+{
+    usbSerialExit();
+}
 
 bool UsbStreamingSend(const void *data, size_t length)
 {

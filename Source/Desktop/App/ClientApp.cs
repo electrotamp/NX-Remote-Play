@@ -96,6 +96,9 @@ public class ClientApp : IApplicationInstance
     }
 
     // Post an action to be handled in the main thread
+    // A view changes how often it is redrawn (the stream follows the monitor, the menus do not need to).
+    internal void SetRenderPace(FramerateCapOptions pace) => Cap.SetMode(pace);
+
     public void PostAction(Action act)
     {
         lock (PendingActions)

@@ -29,7 +29,7 @@ NX Remote Play lets you play your Nintendo Switch on another screen, with sound 
 Play on Windows, Android, Android TV, Google TV or another Switch. Browser play, including Safari on iPhone and iPad, uses a Windows PC connected to the Switch by USB.
 
 > [!IMPORTANT]
-> **The Switch running the game must have custom firmware and homebrew support.** The project is in beta, and compatibility is still being tested. It has only been tested on Switch firmware **23.0.1** with **Atmosphère 1.12.1**.
+> **The Switch running the game must have custom firmware and homebrew support.** The project is in beta, and compatibility is still being tested. It has been tested on Switch firmware **23.0.1** and **23.5.0** with **Atmosphère 1.12.2**.
 
 <p align="center">
   <strong>On this page</strong><br>
@@ -73,7 +73,7 @@ Join the [Discord server](https://discord.gg/cMzfzqqFQj) to chat about NX Remote
 
 ## ✅ What you need
 
-- A Switch or Switch Lite running custom firmware with homebrew support. **Tested firmware:** only Switch firmware 23.0.1 with Atmosphère 1.12.1, on a Switch Lite and a regular Switch. Other firmware versions may not work, especially the streaming patches.
+- A Switch or Switch Lite running custom firmware with homebrew support. **Tested firmware:** Switch firmware 23.0.1 (regular Switch) and 23.5.0 (Switch Lite), both with Atmosphère 1.12.2. Other firmware versions may not work, especially the streaming patches.
 - A device to play on, from the table below.
 - A controller for Windows or TV, or your device’s built-in controls. Android and browser players also offer touch buttons.
 - A USB cable that carries data if you want to connect the Switch to a Windows PC.
@@ -96,7 +96,10 @@ The apps use the project’s connection service to find one another. You do not 
 
 App downloads are listed under **[GitHub Releases](https://github.com/ElectroTamp/NX-Remote-Play/releases)**. GitHub’s **Code → Download ZIP** gives you the source code, not an app installer.
 
-The first beta includes the Switch, Android and Windows apps, plus the background host for the Switch. The Windows app provides browser play. Server programs are not included.
+The second beta includes the Switch, Android and Windows apps, plus the background host for the Switch. The Windows app provides browser play. Server programs are not included.
+
+> [!IMPORTANT]
+> **Coming from beta 1? Update everything.** The connection service only accepts beta 2, so beta 1 apps and consoles show it as offline and cannot join through it. Update the Switch files and every app together. Joining on the same home network does not use the service.
 
 The release package has three app folders:
 
@@ -199,7 +202,7 @@ The Windows app can share a USB-connected Switch with other people. This is **Br
 
 - People using the **Windows, Android or Switch app** join with the Switch’s usual **Session ID** and **Password**.
 - People using a **browser** open a **Local** or **Public** link from the Windows app.
-- Up to **three remote players** can join, each with their own controller on the Switch.
+- Up to **three remote players** can join, each with their own controller on the Switch. Each one gets its own picture quality, sharing the PC’s upload.
 
 **Local links** work on the PC’s network. **Public links** need the router to allow connections from outside. This depends on the router and internet provider; the link can appear even when outside access is blocked.
 
@@ -215,8 +218,13 @@ The app’s own HTTPS certificate may produce a browser warning. Optional automa
 
 ## ✨ Other features
 
-- **Windows screenshots and recording:** save PNG screenshots and MP4 videos, or copy a screenshot to the clipboard. Choose the save folders in Settings.
+- **Windows screenshots and recording:** save PNG screenshots and MP4 videos of the picture as you see it, or copy a screenshot to the clipboard. Choose the save folders in Settings.
+- **Windows picture upscaling and extra frames:** the **Picture upscaling** panel offers Smooth, Sharpen, Cartoon and anime, NVIDIA RTX Video, AI for games, AI for video and photos and AI for anime, each with lighter and stronger levels, an output size up to 4K, and **Extra frames** to double the shown frame rate (adds a little delay). The AI choices run on any DirectX 12 graphics card; NVIDIA RTX cards can optionally download NVIDIA TensorRT to run them faster.
+- **Windows USB bitrate:** choose how much picture detail the Switch sends over USB while you play, or leave it on **Auto**.
 - **Windows virtual camera:** select **NX Remote Play Camera** in OBS, Discord, Zoom or another compatible program. It sends the game picture; set up sound separately in that program.
+- **1080p picture over USB:** while the Windows app streams a Switch over USB, games draw their full 1080p picture at docked speed. A regular or OLED Switch switches to docked mode: its own screen turns off and attached Joy-Cons stop working, as in a TV dock. A Switch Lite keeps its screen on and its controls working. Either returns to handheld 3 seconds after you disconnect. On by default, and can be turned off in the Windows app’s Settings. Docked speed uses more power, so the battery can run down on a weak USB port. On a Switch Lite this is newer and less tested: if the picture freezes or stutters, turn it off.
+- **Viewer names and trusted devices:** each app can send an optional name to the Switch it joins. On the host Switch, **Viewers** shows who is watching; you can turn off a viewer’s controls or HOME button, or mark a device as trusted so its controller is never blocked.
+- **Announcements:** the apps show a scrolling banner when there is news, for example that an update is needed.
 - **Android touch layout:** open **☰ → Controller → Edit layout**, move the buttons and choose **Save layout**. You can also hide the buttons when using a controller.
 
 See the [setup guide](https://nxremoteplay.com/demo/guide.html) for everyday use and the [wiki](https://nxremoteplay.com/wiki/) for detailed settings.
@@ -227,6 +235,7 @@ See the [setup guide](https://nxremoteplay.com/demo/guide.html) for everyday use
 
 | Problem | What to check |
 |---|---|
+| The server shows as offline, or a banner asks you to update | Update the Switch files and every app to the newest release. The connection service turns older versions away. |
 | Cannot join | Hosting is on, the codes match and both apps are from the same release. If you changed the connection server, use the same one on both devices. |
 | USB does not connect | Use a data cable, check the USB driver and select **Connect By USB** if you previously disconnected the session yourself. |
 | Buttons do nothing | On the Switch, open **Controllers → Change Grip/Order**, then press **L and R** on the device you are playing from. Check that sending controller input is enabled in the app. |
@@ -305,7 +314,7 @@ The minimum Android version is **7.0**, though some devices may not work. The Wi
 > [!WARNING]
 > **This beta can send the Session ID and Password to the connection service without encryption.** Someone monitoring that traffic could obtain them. Browser connections use HTTPS, but that does not protect the messages sent separately to the connection service.
 
-Keep codes and links private. Logs may contain addresses and session details; the apps save them locally for you to share if needed. Updates are checked through GitHub and are not installed automatically. Driver downloads, Public link setup and optional certificates also contact outside services. See **`PRIVACY-AND-CONNECTIONS.txt`** in the package.
+Keep codes and links private. Logs may contain addresses and session details; the apps save them locally for you to share if needed. Updates are checked through GitHub and are not installed automatically. Driver downloads, the optional NVIDIA TensorRT download for upscaling, Public link setup and optional certificates also contact outside services. See **`PRIVACY-AND-CONNECTIONS.txt`** in the package.
 
 ---
 

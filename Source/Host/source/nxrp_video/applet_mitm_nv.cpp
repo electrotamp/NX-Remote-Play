@@ -44,9 +44,11 @@
 #include "nvenc_grc_hdrs.h"
 #include "vic_csc_bt709.h"
 #include "nvenc_grc_p.h"
+#include "nvenc_1080p.h"
 #include "applet_mitm_dbgpump.hpp"
 #include "applet_mitm_donor.hpp"
 #include "applet_mitm_slotmatch.hpp"
+#include "applet_mitm_idlework.hpp"
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -118,20 +120,29 @@ constexpr size_t VicBounceSize = 0x200000;
 /* the heap held once streaming has started - engine buffers and the above */
 constexpr size_t VicBaseHeap = VicBounceOff + VicBounceSize;
 static_assert(VicBufsEnd <= VicBounceOff);
-/*  RELAYOUT - the blocker  predicted. Staging used to start
- * 983,040 B into the capture region, which collided with a resident
- * full frame (8,294,400 B). It now starts past a whole slot. */
-constexpr size_t FbSlotBytes = 8847360;
+/* The release (donor) layout drops what only the probes use: the live stream's VIC writes into the encode
+ * arena, so dst holds just the 64x64 fill and self-blit checks, and the bounce reads the game's frame in
+ * 512 KB pieces. Engine buffers end at 1 MB instead of 6, which is what lets 1080p fit the 30 MB donor. */
+constexpr size_t RelDstSize = 0x10000;
+constexpr size_t RelSrcOff = 0x20000;
+constexpr size_t RelBounceOff = 0x30000;
+constexpr size_t RelBounceSize = 0x80000;
+constexpr size_t RelBaseHeap = 0x100000;
+static_assert(0x10000 + RelDstSize <= RelSrcOff && RelSrcOff + VicSrcSize <= RelBounceOff &&
+              RelBounceOff + RelBounceSize <= RelBaseHeap);
+constinit size_t g_vic_dst_size = VicDstSize;
+constinit size_t g_vic_src_off = 0x350000;
+constinit size_t g_vic_bounce_off = VicBounceOff;
+constinit size_t g_vic_bounce_size = VicBounceSize;
+constinit size_t g_vic_base_heap = VicBaseHeap;
+/* The game's frame. A 1920x1088 surface is 8.4 MB in 16-row blocks and 9.8 MB in 32-row blocks (Run AE);
+ * 10 MB also holds one with a 2048-pixel stride. Staging starts past it. */
+constexpr size_t FbSlotBytes = 0xA00000;
 constexpr size_t FbBlockRowStage = FbSlotBytes;
-/* 0x220000 so a 960x540 frame (2,073,600 B) fits. Ceiling is the
- * 16 MB heap: VicBufsEnd + FbSlotBytes + 3 * StreamStageSize must stay
- * under g_ind_size (15,597,568), which caps this at ~2,250,000. */
-/* one encoded access unit is at most VbufSz (0x54000) and rides with the SPS/PPS header, so a stage buffer
- * is 0x60000. They were 0x220000 each for tap's uncompressed USB frames; the USB path is gone. */
-//  controlled baseline: restore the pre-trim stage/arena layout.
-// This is not evidence that 's smaller layout caused the regression.
-constexpr size_t StreamStageSize = 0x220000; /* per stream stage buffer */
-static_assert(0x360000 + 8847360 + 3 * StreamStageSize <= 24u * 1024 * 1024,
+/* one encoded access unit is at most VbufSz (0x54000) and rides with the SPS/PPS header; the desktop
+ * refuses anything larger, so a stage buffer is 0x60000. They were 0x220000 for tap's uncompressed frames. */
+constexpr size_t StreamStageSize = 0x60000; /* per stream stage buffer */
+static_assert(VicBaseHeap + FbSlotBytes + 3 * StreamStageSize <= 24u * 1024 * 1024,
               "vic buffers + slot + stage buffers must fit the heap");
 constinit size_t g_vic_heap_size = 0;
 
@@ -187,6 +198,16 @@ alignas(0x1000) constinit u8 g_usb_hdr[0x1000] = {};
  * (applet_mitm_donor.hpp), not our own heap */
 constinit bool g_donor_mode = false;
 
+/* donor mode: the small release layout */
+void UseDonorLayout()
+{
+    g_vic_dst_size = RelDstSize;
+    g_vic_src_off = RelSrcOff;
+    g_vic_bounce_off = RelBounceOff;
+    g_vic_bounce_size = RelBounceSize;
+    g_vic_base_heap = RelBaseHeap;
+}
+
 void SetVicLayout(uintptr_t addr, size_t size)
 {
     g_vic_heap_size = size;
@@ -194,13 +215,13 @@ void SetVicLayout(uintptr_t addr, size_t size)
     g_vic_cfg_buf = reinterpret_cast<u8 *>(addr + 0x0000);
     g_vic_cmd_buf = reinterpret_cast<u8 *>(addr + 0x4000);
     g_vic_dst_buf = reinterpret_cast<u8 *>(addr + 0x10000);
-    g_vic_src_buf = reinterpret_cast<u8 *>(addr + 0x350000);
+    g_vic_src_buf = reinterpret_cast<u8 *>(addr + g_vic_src_off);
     g_ind_buf = nullptr;
 
     g_ind_size = 0;
     g_stage_buf = nullptr;
     g_stream_stage[0] = g_stream_stage[1] = nullptr;
-    std::memset(reinterpret_cast<void *>(addr), 0, VicBaseHeap);
+    std::memset(reinterpret_cast<void *>(addr), 0, g_vic_base_heap);
 }
 
 bool AllocVicHeap()
@@ -215,13 +236,14 @@ bool AllocVicHeap()
         size_t dsize = 0;
         if (DonorObtain(std::addressof(daddr), std::addressof(dsize)))
         {
-            if (dsize >= VicBaseHeap + 6_MB)
+            UseDonorLayout();
+            if (dsize >= g_vic_base_heap + 6_MB)
             {
                 g_donor_mode = true;
-                SetVicLayout(daddr, VicBaseHeap);
-                g_vic_heap_size = dsize;
-                LogLine("   VIC heap from the donor: %zu MB at 0x%lx (engine buffers %zu MB, capture region %zu MB)",
-                        dsize >> 20, static_cast<unsigned long>(daddr), VicBaseHeap >> 20, (dsize - VicBaseHeap) >> 20);
+                SetVicLayout(daddr, dsize);
+                LogLine("   VIC heap from the donor: %zu KB at 0x%lx (engine buffers %zu KB, capture region %zu KB)",
+                        dsize >> 10, static_cast<unsigned long>(daddr), g_vic_base_heap >> 10,
+                        (dsize - g_vic_base_heap - CaptureTailBytes) >> 10);
                 return true;
             }
             LogLine("   donor gave only %zu MB", dsize >> 20);
@@ -260,16 +282,15 @@ bool CaptureAcquire(const char *who)
     }
     if (g_donor_mode)
     {
-        const size_t cap = g_vic_heap_size - VicBaseHeap - CaptureTailBytes;
-        g_ind_buf = reinterpret_cast<u8 *>(g_vic_heap + VicBaseHeap);
+        const size_t cap = g_vic_heap_size - g_vic_base_heap - CaptureTailBytes;
+        g_ind_buf = reinterpret_cast<u8 *>(g_vic_heap + g_vic_base_heap);
         g_ind_size = cap;
 
         g_stage_buf = g_ind_buf + FbBlockRowStage;
         g_stream_stage[0] = g_stage_buf + StreamStageSize;
         g_stream_stage[1] = g_stream_stage[0] + StreamStageSize;
         std::memset(g_ind_buf, 0, cap);
-        LogLine("   %s: capture memory (donor): %zu MB at %p", who, cap / (1024 * 1024),
-                static_cast<void *>(g_ind_buf));
+        LogLine("   %s: capture memory (donor): %zu KB at %p", who, cap / 1024, static_cast<void *>(g_ind_buf));
         return true;
     }
     size_t total = 0;
@@ -362,6 +383,7 @@ constexpr u32 DstH = 64;
 constexpr u32 DstStridePx = 256; /* 1024 B pitch */
 constexpr u32 DstPitch = DstStridePx * 4;
 constexpr u32 DstSize = DstPitch * DstH; /* 65536 */
+static_assert(DstSize <= RelDstSize, "the release dst holds the fill and self-blit checks");
 static_assert(DstSize <= VicDstSize);
 
 constinit ::Service g_nv_srv = {};
@@ -668,11 +690,11 @@ void HoldDeviceZero(u32 chan_fd)
     {
         const auto sma = svc::SetMemoryAttribute(reinterpret_cast<uintptr_t>(cpu), size, svc::MemoryAttribute_Uncached,
                                                  svc::MemoryAttribute_Uncached);
-        LogLine("   SetMemoryAttribute(%p, 0x%x, uncached) rc=0x%x", cpu, size, sma.GetValue());
+        LogDev("   SetMemoryAttribute(%p, 0x%x, uncached) rc=0x%x", cpu, size, sma.GetValue());
     }
     else
     {
-        LogLine("   nvmapOwn(%p, 0x%x) kept CACHEABLE - caller must flush before submit", cpu, size);
+        LogDev("   nvmapOwn(%p, 0x%x) kept CACHEABLE - caller must flush before submit", cpu, size);
     }
 
     struct
@@ -683,7 +705,7 @@ void HoldDeviceZero(u32 chan_fd)
     rc = NvIoctl(fd, NvmapIocGetId, std::addressof(gi), sizeof(gi), std::addressof(nverr));
     *out_handle = cr.handle;
     *out_id = gi.id;
-    LogLine("   nvmapOwn ok handle=%u id=%u kind=%u size=0x%x", cr.handle, gi.id, kind, size);
+    LogDev("   nvmapOwn ok handle=%u id=%u kind=%u size=0x%x", cr.handle, gi.id, kind, size);
     return rc;
 }
 
@@ -1091,7 +1113,9 @@ u32 AppendIncrSyncpt(u32 *w, u32 n, u32 syncpt, bool after_engine_op)
  * zero address does not fail politely, it HANGS, and a hung VIC takes the
  * compositor and the whole console with it. Every address the engine will
  * dereference is checked here, once, rather than trusted per call site. */
-bool RunOneJob(const char *stage, VicJob job, bool set_class, const JobCtx &c)
+/* submitted_fence: return right after the submit with the job's fence, for the caller to wait on (VicWaitFence) */
+bool RunOneJob(const char *stage, VicJob job, bool set_class, const JobCtx &c, u32 *submitted_fence = nullptr,
+               const u32 *band_rows = nullptr)
 {
     VicStage(stage);
 
@@ -1120,6 +1144,17 @@ bool RunOneJob(const char *stage, VicJob job, bool set_class, const JobCtx &c)
         FillBlitConfig(cfg, g_strip_src, g_strip_out);
         cfg->outputConfig.OutputFlipX = (g_strip_flip & 1) ? 1 : 0;
         cfg->outputConfig.OutputFlipY = (g_strip_flip & 2) ? 1 : 0;
+        if (band_rows != nullptr)
+        {
+            /* one band of a 1:1 picture: the same rows in and out, and only those rows of the output written */
+            vic::SlotConfig *slot = std::addressof(cfg->slotStruct[0].slotConfig);
+            slot->SourceRectTop = static_cast<u64>(band_rows[0]) << 16;
+            slot->SourceRectBottom = static_cast<u64>(band_rows[1]) << 16;
+            slot->DestRectTop = band_rows[0];
+            slot->DestRectBottom = band_rows[1];
+            cfg->outputConfig.TargetRectTop = band_rows[0];
+            cfg->outputConfig.TargetRectBottom = band_rows[1];
+        }
         break;
     }
     if (g_csc_override != nullptr && g_csc_override->where != 0)
@@ -1205,6 +1240,11 @@ bool RunOneJob(const char *stage, VicJob job, bool set_class, const JobCtx &c)
     {
         LogLine("   [%s] SUBMIT REJECTED", stage);
         return false;
+    }
+    if (submitted_fence != nullptr)
+    {
+        *submitted_fence = fence_val;
+        return true;
     }
 
     /* Read the cmdbuf back: nvservices patches reloc targets in place,
@@ -1339,14 +1379,15 @@ bool RunOneJob(const char *stage, VicJob job, bool set_class, const JobCtx &c)
  * heap exists - reads only happen while streaming, after it is taken */
 u8 *VicBounceBuffer()
 {
-    return g_vic_heap != 0 ? reinterpret_cast<u8 *>(g_vic_heap + VicBounceOff) : nullptr;
+    return g_vic_heap != 0 ? reinterpret_cast<u8 *>(g_vic_heap + g_vic_bounce_off) : nullptr;
 }
 size_t VicBounceBufferSize()
 {
-    return VicBounceSize;
+    return g_vic_bounce_size;
 }
 
 constinit u32 g_probe_delay_s = 120;
+constinit std::atomic<bool> g_streaming_now{false}; /* a stream is running (the USB watchdog's step age) */
 
 constinit std::atomic<u32> g_queue_count{0};
 constinit std::atomic<s32> g_queue_slot{-1};
@@ -1361,6 +1402,45 @@ constinit std::atomic<u32> g_source_epoch{0};
 constinit std::atomic<u64> g_queue_fence[4] = {};
 constinit std::atomic<u32> g_queue_seq{0};
 constinit PresentRec g_present_ring[PresentRingSize] = {};
+
+/* The step the stream loop is in, so the USB watchdog can name the call a stalled stream is stuck in
+ * (its own statistics only count calls that return) */
+enum NsStep : u32
+{
+    NsIdle,
+    NsTop,
+    NsPacing,
+    NsEncodeWait,
+    NsDeliveryWait,
+    NsAudio,
+    NsSubmit,
+    NsHold,
+    NsPresentWait,
+    NsFence,
+    NsCalibrate,
+    NsReadSlot,
+    NsRecheck,
+    NsVic,
+    NsShot,
+    NsRate,
+    NsEncodeSubmit,
+    NsSizeCheck,
+    NsProgress,
+};
+constexpr const char *NsStepName[] = {
+    "idle",           "loop checks",   "capture pacing", "waiting for NVENC",  "waiting for delivery",
+    "game audio",     "handing the frame to USB",        "first-frame slot match", "waiting for a present",
+    "present fence",  "slot calibrate", "reading the game slot", "slot re-check",  "VIC",
+    "screenshot",     "rate control",  "NVENC submit",   "size check",         "progress log",
+};
+constinit std::atomic<u32> g_ns_step{NsIdle};
+constinit std::atomic<u64> g_ns_step_tick{0};
+
+inline void NsMark(NsStep step)
+{
+    g_ns_step.store(step, std::memory_order_relaxed);
+    g_ns_step_tick.store(armGetSystemTick(), std::memory_order_relaxed);
+}
 
 namespace
 {
@@ -1644,7 +1724,7 @@ void RunVicBlit(s32 slot)
         VicStage("vb:6_cmd_FAILED");
         goto close_sess;
     }
-    rc = NvmapOwn(nvmap_fd, g_vic_dst_buf, VicDstSize, 0, std::addressof(dst_handle), std::addressof(dst_id));
+    rc = NvmapOwn(nvmap_fd, g_vic_dst_buf, g_vic_dst_size, 0, std::addressof(dst_handle), std::addressof(dst_id));
     if (R_FAILED(rc))
     {
         VicStage("vb:6_dst_FAILED");
@@ -1972,9 +2052,13 @@ static_assert(sizeof(SftHdrWire) == 32, "must match nxrp_hdr_t in tools/raw-recv
  * engine time against ~4.3 ms of CPU. */
 
 // Reattach after source changes and stop a stream when its viewer leaves.
-bool FindSwapchainBySize(::ams::svc::Handle dbg, u64 want, u64 *out)
+bool FindSwapchainBySize(::ams::svc::Handle dbg, u64 want, u64 *out, bool *exact = nullptr)
 {
     u64 addr = 0, best = 0, best_size = ~UINT64_C(0);
+    if (exact)
+    {
+        *exact = false;
+    }
     for (u32 steps = 0; steps < 4000; ++steps)
     {
         ::ams::svc::MemoryInfo mi = {};
@@ -1988,6 +2072,10 @@ bool FindSwapchainBySize(::ams::svc::Handle dbg, u64 want, u64 *out)
         if (dev && mi.size == want)
         {
             *out = mi.base_address;
+            if (exact)
+            {
+                *exact = true;
+            }
             return true;
         }
         /* some homebrew keeps its framebuffers inside a larger
@@ -2111,9 +2199,57 @@ u32 FindSlotCandidates(::ams::svc::Handle dbg, u64 buf, const u32 *slot_off, u32
  * them while streaming (, from WillMidia's PR #4 - it replaces
  * 's calibration before the stream, which held the picture back
  * 2-6 s and never started on a still screen). */
-bool LocateSwapchain(::ams::svc::Handle dbg, GameSurface &geo, u64 *base, const char *who)
+/* TotK's exact swapchain region stopped being reported as its own region after the Controller applet
+ * opened (same process, no new buffers), and the fallback streamed its textures for the rest of the session.
+ * The last exact find per process is kept so a later search can go back to it. */
+u64 g_exact_pid = 0, g_exact_base = 0, g_exact_want = 0;
+/* the current session's base is a fallback guess although this process had an exact region before */
+bool g_locate_guess_risky = false;
+/* the current session reads from the remembered exact address */
+bool g_locate_remembered = false;
+u32 g_guess_restarts = 0;
+
+bool RememberedSwapchain(::ams::svc::Handle dbg, u64 pid, u64 want, u64 *base)
+{
+    if (pid == 0 || pid != g_exact_pid || want != g_exact_want)
+    {
+        return false;
+    }
+    ::ams::svc::MemoryInfo mi = {};
+    ::ams::svc::PageInfo pi = {};
+    /* the regions over the old span: says whether the swapchain merged into a neighbour or moved */
+    for (u64 a = g_exact_base; a < g_exact_base + want;)
+    {
+        if (!DbgQuery(dbg, std::addressof(mi), std::addressof(pi), a) || mi.size == 0)
+        {
+            break;
+        }
+        LogLine("     at the old swapchain: region 0x%010llx, %llu KB: state 0x%x attr 0x%x perm 0x%x, device mappings %u",
+                static_cast<unsigned long long>(mi.base_address), static_cast<unsigned long long>(mi.size >> 10),
+                static_cast<u32>(mi.state), static_cast<u32>(mi.attribute), static_cast<u32>(mi.permission),
+                mi.device_count);
+        a = mi.base_address + mi.size;
+    }
+    if (!DbgQuery(dbg, std::addressof(mi), std::addressof(pi), g_exact_base))
+    {
+        return false;
+    }
+    const bool dev = (static_cast<u32>(mi.attribute) & ::ams::svc::MemoryAttribute_DeviceShared) != 0 ||
+                     mi.device_count > 0;
+    /* the whole old span inside one region that the display can still read */
+    if (!dev || mi.device_count < 2 || mi.base_address + mi.size < g_exact_base + want)
+    {
+        return false;
+    }
+    *base = g_exact_base;
+    return true;
+}
+
+bool LocateSwapchain(::ams::svc::Handle dbg, GameSurface &geo, u64 *base, const char *who, u64 pid = 0)
 {
     AMS_UNUSED(who);
+    g_locate_guess_risky = false;
+    g_locate_remembered = false;
     u64 want = FbSwapSize;
     if (geo.num_slots != 0 && geo.buf_size != 0)
     {
@@ -2127,7 +2263,33 @@ bool LocateSwapchain(::ams::svc::Handle dbg, GameSurface &geo, u64 *base, const 
         }
         want = static_cast<u64>(top) + geo.buf_size;
     }
-    return FindSwapchainBySize(dbg, want, base);
+    if (pid != g_exact_pid)
+    {
+        g_guess_restarts = 0;
+    }
+    bool exact = false;
+    const bool found = FindSwapchainBySize(dbg, want, base, std::addressof(exact));
+    if (exact)
+    {
+        g_exact_pid = pid;
+        g_exact_base = *base;
+        g_exact_want = want;
+        return true;
+    }
+    if (pid != 0 && pid == g_exact_pid)
+    {
+        LogLine("   swapchain: the exact region at 0x%010llx this game had is gone",
+                static_cast<unsigned long long>(g_exact_base));
+        if (RememberedSwapchain(dbg, pid, want, base))
+        {
+            LogLine("   swapchain: reading from 0x%010llx again (still mapped for the display)",
+                    static_cast<unsigned long long>(*base));
+            g_locate_remembered = true;
+            return true;
+        }
+        g_locate_guess_risky = found;
+    }
+    return found;
 }
 
 void RunLive(u32 vfd, u32 nvmap_fd, u32 cmd_handle, u32 syncpt, u32 cfg_addr)
@@ -2360,7 +2522,7 @@ void RunLive(u32 vfd, u32 nvmap_fd, u32 cmd_handle, u32 syncpt, u32 cfg_addr)
         }
         u64 slot_base = 0;
         const u64 f0 = armTicksToNs(armGetSystemTick());
-        const bool found = LocateSwapchain(dbg, geo, std::addressof(slot_base), "live");
+        const bool found = LocateSwapchain(dbg, geo, std::addressof(slot_base), "live", pid.value);
         u64 want = FbSwapSize;
         if (geo.num_slots != 0 && geo.buf_size != 0)
         {
@@ -2528,18 +2690,60 @@ static_assert(CornerBlockRows * 128 >= NvfH && CornerBlockRowBytes * 120 / 80 ==
 
 /* everything size-dependent about an encode arena, so one set of
  * code drives 720p (the constants above, unchanged) and 1080p. */
+/* waits for a job RunOneJob only submitted; the same 0.5 s budget as a stream job */
+bool VicWaitFence(u32 syncpt, u32 fence)
+{
+    const u32 cfd = CtrlFd();
+    if (cfd == 0)
+    {
+        return false;
+    }
+    for (u32 spin = 0; spin < 5000; ++spin)
+    {
+        struct
+        {
+            u32 id;
+            u32 value;
+        } r = {syncpt, 0};
+        u32 e = 0;
+        NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e));
+        if (static_cast<s32>(r.value - fence) >= 0)
+        {
+            return true;
+        }
+        os::SleepThread(TimeSpan::FromMicroSeconds(100));
+    }
+    return false;
+}
+
+/* Diagnostic: CPU time this thread has run on all cores. A copy whose CPU time is far below its wall time
+ * was preempted on core 3; one that used the CPU throughout is slow by itself. */
+u64 ThreadCpuNs()
+{
+    u64 ticks = 0;
+    if (R_FAILED(::ams::svc::GetInfo(std::addressof(ticks), ::ams::svc::InfoType_ThreadTickCount,
+                                     ::ams::svc::PseudoHandle::CurrentThread, UINT64_MAX)))
+    {
+        return 0;
+    }
+    return armTicksToNs(ticks);
+}
+
 struct NvfLayout
 {
     u32 w, h;
     OutDesc out;      /* what the VIC writes for NVENC */
-    u32 off_setup, off_status, off_rc, off_cmd, off_bits, off_hist;
+    u32 luma, chroma; /* plane bytes, 16-row blocks */
+    u32 off_setup, off_status, off_rc, off_cmd, off_bits, bits_size, off_hist;
     u32 off_cur, off_cur_uv, off_ref_out, arena_size;
     u32 off_setup_p, off_ref_b, off_me_a, off_me_b, arena_size_p; /* P frames */
+    u32 off_cur2, off_cur2_uv, arena_size_pipe;                   /* a second picture, for the pipeline */
     const u8 *idr_setup, *p_setup;
     const u8 *hdrs;
     u32 hdrs_len;
 };
 const NvfLayout &Layout720(); /* defined past the P-frame constants */
+const NvfLayout &Layout1080();
 
 struct NvfCtx
 {
@@ -2547,6 +2751,7 @@ struct NvfCtx
     u32 ah;                         /* its nvmap handle */
     u32 efd, esyncpt;               /* msenc channel */
     u32 enc;                        /* arena IOVA in the msenc channel */
+    const NvfLayout *lay = nullptr; /* nullptr = Layout720 */
 };
 
 /* Where one job's setup and references live in the arena. The default
@@ -2569,13 +2774,84 @@ constexpr u32 NvfControlConstQp = 0x00001103u;
 constexpr u32 NvfControlHwRc = 0x12001103u;
 struct HwRcConfig
 {
+    bool on = false;
     u32 fps = 60, cpb_ms = 250, min_qp = 16, max_qp = 51, start_qp = 30, gop = 240;
 };
+
+/* USB-bridge stream (no Wi-Fi viewer): its own QP floor and CPB, which must keep one frame under the 0x54000-byte
+ * video buffer. The size in bytes is what is kept at every rate: about the 312 KB that 125 ms gave at 20 Mbps and 250 ms
+ * at 10 (CPBs of 60 and 90 ms at 10 Mbps, 75 and 112 KB, starved the keyframes). */
+constexpr u32 UsbMinQp = 16;
+constexpr u32 UsbCpbBytes = 0x52000, UsbCpbMaxMs = 125;
+static_assert(UsbCpbBytes <= 0x54000, "the USB CPB fits one video buffer");
+static u32 UsbCpbMs(u32 bps)
+{
+    const u32 ms = static_cast<u32>(static_cast<u64>(UsbCpbBytes) * 8000 / (bps ? bps : 1));
+    return ms < UsbCpbMaxMs ? ms : UsbCpbMaxMs;
+}
+
+/* The USB video target, changed during a stream. The desktop sends its slider value with USB control operation
+ * 10 (kbps, 0 = Auto). Auto starts at 20 Mbps and follows the frames the stream drops: each 2 s window with more than 3%
+ * of the game's presents skipped steps down 2 Mbps (floor 8); five windows in a row under 1% step up 1 Mbps (ceiling 30).
+ * At 1080p MK8D sent 58.7 fps at 20 Mbps and 52-54 at 30: the reads of each frame slow down with the rate.
+ * The learned rate is kept for the next stream of this boot. */
+static std::atomic<u32> g_usb_video_kbps{0};
+extern "C" void NxrpSetUsbVideoKbps(u32 kbps)
+{
+    g_usb_video_kbps.store(kbps, std::memory_order_relaxed);
+}
+struct UsbRate
+{
+    static constexpr u32 AutoStart = 20000000, AutoFloor = 8000000, AutoCeiling = 30000000;
+    u32 auto_bps = AutoStart, calm_windows = 0, sent0 = 0, dropped0 = 0;
+    u64 window_ns = 0;
+    static u32 Asked()
+    {
+        const u32 kbps = g_usb_video_kbps.load(std::memory_order_relaxed);
+        return kbps == 0 ? 0 : (kbps < 5000 ? 5000 : kbps > 40000 ? 40000 : kbps) * 1000;
+    }
+    u32 Current() const
+    {
+        const u32 asked = Asked();
+        return asked ? asked : auto_bps;
+    }
+    // called every 200 ms by the stream loop with its running counts
+    u32 Target(u64 now_ns, u32 sent, u32 dropped)
+    {
+        if (window_ns == 0 || sent < sent0 || dropped < dropped0)
+        {
+            window_ns = now_ns; sent0 = sent; dropped0 = dropped;   // a new stream: counts start again
+            return Current();
+        }
+        if (now_ns - window_ns >= 2000000000ULL)
+        {
+            const u32 s = sent - sent0, d = dropped - dropped0;
+            window_ns = now_ns; sent0 = sent; dropped0 = dropped;
+            if (Asked() == 0 && s + d >= 30)
+            {
+                if (d * 100 > (s + d) * 3)
+                {
+                    auto_bps = auto_bps > AutoFloor + 2000000 ? auto_bps - 2000000 : AutoFloor;
+                    calm_windows = 0;
+                }
+                else if (d * 100 < s + d && ++calm_windows >= 5)
+                {
+                    auto_bps = auto_bps + 1000000 < AutoCeiling ? auto_bps + 1000000 : AutoCeiling;
+                    calm_windows = 0;
+                }
+                else if (d * 100 >= s + d)
+                    calm_windows = 0;
+            }
+        }
+        return Current();
+    }
+};
+static UsbRate g_usb_rate;
 
 /* Writes the rate-control block of a 4 KiB setup for `bitrate` bits per second. grc's own setup supplied the
  * rest (HRD type 1 = VCL only, QP step limits 6 and 3). Bmin scales with the CPB size from grc's 277 at 5 Mbit
  * (unconfirmed: the header says the driver computes it at sequence level). */
-void ApplyHwRc(u8 *setup, const HwRcConfig &c, u32 bitrate)
+void ApplyHwRc(u8 *setup, const HwRcConfig &c, u32 bitrate, u32 macroblocks)
 {
     auto *rc = reinterpret_cast<nvenc_h264_rc_s *>(setup + SetupRc);
     const u32 cpb = static_cast<u32>(static_cast<u64>(bitrate) * c.cpb_ms / 1000);
@@ -2590,8 +2866,8 @@ void ApplyHwRc(u8 *setup, const HwRcConfig &c, u32 bitrate)
     rc->vcl_cpb_size = static_cast<int>(cpb);
     rc->vcl_bitrate = static_cast<int>(bitrate);
     rc->gop_length = c.gop;
-    rc->Np = static_cast<int>(c.gop - 1);
-    rc->R = static_cast<int>(bitrate / (c.fps * ((NvfW / 16) * (NvfH / 16))));
+    rc->Np = static_cast<int>(c.gop > 0 ? c.gop - 1 : 0);
+    rc->R = static_cast<int>(bitrate / (c.fps * (macroblocks != 0 ? macroblocks : 1)));
     rc->Bmin = static_cast<int>(static_cast<u64>(277) * cpb / 5000000u);
 }
 
@@ -2601,7 +2877,7 @@ void ApplyHwRc(u8 *setup, const HwRcConfig &c, u32 bitrate)
 int NvfSubmit(const NvfCtx &x, u32 pic_index, const NvfJob &j, u32 *out_fence, u64 *out_t0)
 {
     u8 *const a = x.a;
-    const NvfLayout &L = Layout720();
+    const NvfLayout &L = x.lay != nullptr ? *x.lay : Layout720();
     /* poison only the picture index: it is what says "our job wrote this" */
     const u32 poison = 0xA5A5A5A5u;
     std::memcpy(a + L.off_status, std::addressof(poison), 4);
@@ -2681,7 +2957,7 @@ int NvfSubmit(const NvfCtx &x, u32 pic_index, const NvfJob &j, u32 *out_fence, u
 int NvfWaitDone(const NvfCtx &x, u32 pic_index, u32 fence_val, u64 t0, nvenc_pic_stat_s *st, u64 *enc_ns)
 {
     u8 *const a = x.a;
-    const NvfLayout &L = Layout720();
+    const NvfLayout &L = x.lay != nullptr ? *x.lay : Layout720();
     const u64 w0 = armTicksToNs(armGetSystemTick());
     const u32 cfd = CtrlFd();
     bool fence_done = false, ours = false;
@@ -2728,6 +3004,33 @@ int NvfWaitDone(const NvfCtx &x, u32 pic_index, u32 fence_val, u64 t0, nvenc_pic
     g_nvf_last_fence = fence_val;
     g_nvf_last_pic = st->picture_index;
     return (fence_done && ours) ? 0 : 2;
+}
+
+/* has a submitted job finished? One syncpoint read, one status look,
+ * no waiting - for use inside another wait. */
+bool NvfPollDone(const NvfCtx &x, u32 pic_index, u32 fence_val)
+{
+    const u32 cfd = CtrlFd();
+    if (cfd == 0)
+    {
+        return false;
+    }
+    struct
+    {
+        u32 id;
+        u32 value;
+    } r = {x.esyncpt, 0};
+    u32 e2 = 0;
+    NvIoctl(cfd, NvHostIocCtrlSyncptRead, std::addressof(r), sizeof(r), std::addressof(e2));
+    if (static_cast<s32>(r.value - fence_val) < 0)
+    {
+        return false;
+    }
+    const NvfLayout &L = x.lay != nullptr ? *x.lay : Layout720();
+    armDCacheFlush(x.a + L.off_status, 0x80);
+    u32 pi = 0;
+    std::memcpy(std::addressof(pi), x.a + L.off_status, 4);
+    return pi == pic_index;
 }
 
 /* has a submitted job finished? One syncpoint read, one status look,
@@ -2940,8 +3243,11 @@ struct SizeCheck
             {
                 vote = 0;
             }
-            else if (moved_in)
+            else if (moved_in && CropSmall(crop))
             {
+                /* a still outside only means 720p when the game's own crop says so: a 1080p
+                 * picture with no crop and a static outer area flipped every few seconds
+                 * (seen with a homebrew app) */
                 vote = 2;
             }
         }
@@ -3008,6 +3314,11 @@ struct NvfSession
     u64 fence_wait_sum = 0, fence_wait_max = 0;
     size_t arena_base = NvfArenaBase;
     u32 arena_size = NvfArenaSize;
+    const NvfLayout *lay = nullptr; /* nullptr = 720p */
+    const NvfLayout &Lay() const
+    {
+        return lay != nullptr ? *lay : Layout720();
+    }
     u32 nvfd = 0;          /* the nvmap fd our handles live on, to free them */
     /* the game's swapchain geometry. The defaults are MK8's, which
      * every run before  hard-coded: three 1920x1080 A8B8G8R8 slots
@@ -3020,6 +3331,61 @@ struct NvfSession
     bool CornerFast() const
     {
         return corner && mk8_layout;
+    }
+
+    /* A full 1920x1080 frame is read in three bands of three 128-row blocks, and each band goes to the
+     * VIC as soon as it is in, so the conversion runs under the next band's read instead of after the whole read.
+     * Only the 1:1 1080p stream with nothing to crop, window or flip; band_cur (the picture's arena offset) is set
+     * by the stream loop, and banded says the last read converted the picture as well. */
+    static constexpr u32 BandBlockRows = 3, Bands = 3;
+    u32 band_cur = 0;
+    bool banded = false;
+    u64 band_vic_wait_ns = 0; /* of the last banded read: time spent waiting for band jobs (the rest is the copy) */
+    u64 copy_cpu_ns = 0, copy_wall_ns = 0; /* of the last read: the copy's CPU time and wall time */
+    /* Diagnostic: each debug-read call timed. One long call among quick ones = the call waited (a lock held
+     * elsewhere, KPageTableBase::ReadDebugMemory takes the game's page-table lock per call); all calls slow = the
+     * copy itself is slow. The pieces stay at 0340's 2 MB (256 KB and 64 KB showed no clear gain, 0361/0362). */
+    u32 read_piece = ReadPiece;
+    u32 call_n = 0, call_slow = 0;
+    u64 call_max_ns = 0, call_sum_ns = 0;
+    bool TimedRead(::ams::svc::Handle dbg, u8 *dst, u64 va, u32 n)
+    {
+        const u64 t = armTicksToNs(armGetSystemTick());
+        const bool ok = DbgRead(dbg, dst, va, n);
+        const u64 d = armTicksToNs(armGetSystemTick()) - t;
+        ++call_n;
+        call_sum_ns += d;
+        if (d > UINT64_C(5000000))
+        {
+            ++call_slow;
+        }
+        if (d > call_max_ns)
+        {
+            call_max_ns = d;
+        }
+        return ok;
+    }
+    u32 banded_frames = 0;
+    bool BandsOk() const
+    {
+        u32 wx = 0, wy = 0, ww = 0, wh = 0;
+        return band_cur != 0 && lay == std::addressof(Layout1080()) && !corner && size_check_ok &&
+               src.w == 1920 && src.h == 1080 && src.stride_px == 1920 && src.blk_h_log2 == 4 &&
+               buf_bytes == FbSlotSize && present_flip == 0 && PresentRect(src, cap_crop) == (src.w << 16 | src.h) &&
+               !OffsetWindow(src, &wx, &wy, &ww, &wh);
+    }
+    bool VicBand(u32 band, u32 *fence)
+    {
+        const u32 rows[2] = {band * BandBlockRows * 128, band + 1 == Bands ? src.h - 1 : (band + 1) * BandBlockRows * 128 - 1};
+        g_strip_src = src;
+        g_strip_out = Lay().out;
+        g_strip_flip = 0;
+        JobCtx vc{vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + band_cur, slot_vic, 0, 0, 0, 0, SelfSrc};
+        vc.out_is_dst_buf = false;
+        g_csc_override = std::addressof(NvfBt709);
+        const bool ok = RunOneJob("ns:vic-band", VicJob::BlitStrip, true, vc, fence, rows);
+        g_csc_override = nullptr;
+        return ok;
     }
 
     /* One nvmap object per slot (GameSurface::separate, Smash
@@ -3039,6 +3405,7 @@ struct NvfSession
     bool sep_layout = false;    /* the geometry says one object per slot */
     bool sep = false;           /* reading per-slot buffers */
     bool sep_locked = false;    /* matched (or given up): no more sampling */
+    bool sep_matched = false;   /* matched, not given up */
     bool still_guessed = false; /* slot_cand from StillGuess (a still picture), not yet matched */
     bool guess_trusted = false; /* slot_cand is the last session's match */
     u32 held_ms = 0;            /* how long the first frames waited for the match */
@@ -3063,7 +3430,7 @@ struct NvfSession
      * the slots are offsets in it (MK8) */
     void PrepareSlots(::ams::svc::Handle dbg, u64 slot_base, const char *who)
     {
-        sep = sep_locked = still_guessed = false;
+        sep = sep_locked = sep_matched = still_guessed = false;
         u64 span = buf_bytes;
         for (u32 k = 0; k < nslots; ++k)
         {
@@ -3074,8 +3441,9 @@ struct NvfSession
         }
         ::ams::svc::MemoryInfo mi = {};
         ::ams::svc::PageInfo pi = {};
-        const bool exact = DbgQuery(dbg, std::addressof(mi), std::addressof(pi), slot_base) &&
-                           mi.base_address == slot_base && mi.size == span;
+        const bool exact = (g_locate_remembered && slot_base == g_exact_base && span == g_exact_want) ||
+                           (DbgQuery(dbg, std::addressof(mi), std::addressof(pi), slot_base) &&
+                            mi.base_address == slot_base && mi.size == span);
         if (!sep_layout && exact)
         {
             return;
@@ -3252,6 +3620,7 @@ struct NvfSession
         {
             std::memcpy(slot_cand, m, nslots);
             sep_locked = true;
+            sep_matched = true;
             g_slot_match.n = nslots;
             g_slot_match.buf = buf_bytes;
             char line[200];
@@ -3429,10 +3798,12 @@ struct NvfSession
         /* zeroed and flushed BEFORE any engine writes it, so no dirty
          * line from the memset can be written back over engine output */
         x.a = g_ind_buf + arena_base;
+        x.lay = lay;
         std::memset(x.a, 0, arena_size);
-
-        std::memcpy(x.a + Layout720().off_setup, Layout720().idr_setup, 0x1000);
-
+        if (Lay().idr_setup != nullptr)
+        {
+            std::memcpy(x.a + Lay().off_setup, Lay().idr_setup, 0x1000);
+        }
         armDCacheFlush(x.a, arena_size);
         u32 aid = 0;
         if (R_FAILED(NvmapOwn(nvmap_fd, x.a, arena_size, 0, std::addressof(x.ah), std::addressof(aid), true)))
@@ -3486,14 +3857,14 @@ struct NvfSession
         }
         LogLine(
             "   %s: arena %u KB at +%zu KB; VIC sees it at %#x, NVENC at %#x (syncpt %u); picture %#x/%#x, bits %#x",
-            who, arena_size / 1024, arena_base / 1024, arena_vic, x.enc, x.esyncpt, x.enc + Layout720().off_cur,
-            x.enc + Layout720().off_cur_uv, x.enc + Layout720().off_bits);
+            who, arena_size / 1024, arena_base / 1024, arena_vic, x.enc, x.esyncpt, x.enc + Lay().off_cur,
+            x.enc + Lay().off_cur_uv, x.enc + Lay().off_bits);
         seen = g_queue_count.load(std::memory_order_relaxed);
         return true;
     }
 
-    // Wait for the producer fence before copying a queued slot.
-
+    EncodeIdleWork idle_work;
+    bool early_poll = false; /* (PR #12): poll it while waiting for a present too */
     u64 last_flush_ns = 0;
 
     /* was 30 ms. Pokemon Sword queues each frame ~20 ms
@@ -3548,6 +3919,10 @@ struct NvfSession
                 {
                     timed_out = true;
                     break;
+                }
+                if (idle_work.Poll())
+                {
+                    continue;
                 }
                 os::SleepThread(TimeSpan::FromMicroSeconds(250));
             }
@@ -3741,9 +4116,15 @@ struct NvfSession
             return true;
         }
 
+        NsMark(NsHold);
         this->HoldForMatch(dbg);
+        NsMark(NsPresentWait);
         for (u32 spins = 0; g_queue_count.load(std::memory_order_acquire) == seen && spins < 50; ++spins)
         {
+            if (early_poll)
+            {
+                idle_work.Poll();
+            }
             os::SleepThread(TimeSpan::FromMilliSeconds(1));
         }
         // a low-present-rate game must not repeatedly encode an old
@@ -3756,12 +4137,17 @@ struct NvfSession
                 if (!CaptureVideoViewerPresent() || !HybridGameFocused() ||
                     (qt && armTicksToNs(armGetSystemTick() - qt) >= 1000000000ULL))
                     return false;
+                if (early_poll)
+                    idle_work.Poll();
                 os::SleepThread(TimeSpan::FromMilliSeconds(1));
             }
         }
         for (u32 retry = 0;;)
         {
-
+            if (early_poll)
+            {
+                idle_work.Poll();
+            }
             const u32 qnow = g_queue_count.load(std::memory_order_acquire);
             if (qnow == seen)
             {
@@ -3791,6 +4177,7 @@ struct NvfSession
                 }
                 if (!have_pick && have_oldest)
                 {
+                    NsMark(NsFence);
                     this->WaitPresentFence(oldest.fence_n, oldest.fence);
                     pick = oldest;
                     have_pick = true;
@@ -3814,11 +4201,14 @@ struct NvfSession
                     cap_win = pick.win;
                     cap_win_xy = pick.win_xy;
                     const s32 slot = pick.slot;
+                    NsMark(NsCalibrate);
                     this->Calibrate(dbg, pick.count, slot);
+                    NsMark(NsReadSlot);
                     if (!this->ReadSlot(dbg, this->SlotAddr(slot_base, slot), read_ns, sig))
                     {
                         return false;
                     }
+                    NsMark(NsRecheck);
                     /* the slot is the game's again once the present
                      * after it is on screen - and that needs its fence. If
                      * it was reached before the read ended (a slow read, a
@@ -3871,6 +4261,7 @@ struct NvfSession
         }
         if (now != seen)
         {
+            NsMark(NsFence);
             this->WaitPresentFence(fn, fence);
         }
         if (dropped != nullptr && now - seen > 1)
@@ -3878,7 +4269,9 @@ struct NvfSession
             *dropped += now - seen - 1;
         }
         seen = now;
+        NsMark(NsCalibrate);
         this->Calibrate(dbg, now, slot);
+        NsMark(NsReadSlot);
         return this->ReadSlot(dbg, this->SlotAddr(slot_base, slot), read_ns, sig);
     }
 
@@ -3935,6 +4328,10 @@ struct NvfSession
     {
         const u64 t0 = armTicksToNs(armGetSystemTick());
         last_read = base;
+        /* every read starts its copy counters afresh (the corner read below is not timed) */
+        copy_cpu_ns = copy_wall_ns = 0;
+        call_n = call_slow = 0;
+        call_max_ns = call_sum_ns = 0;
         if (CornerFast())
         {
             for (u32 br = 0; br < CornerBlockRows; ++br)
@@ -3947,18 +4344,86 @@ struct NvfSession
                 armDCacheFlush(dst, CornerBlockRowBytes);
             }
         }
+        else if (BandsOk())
+        {
+            const u32 bytes = static_cast<u32>(FbSlotSize);
+            const u32 band_bytes = static_cast<u32>(FbBlockRow) * BandBlockRows;
+            static_assert(FbBlockRow * BandBlockRows * Bands == FbSlotSize, "three bands make one slot");
+            last_read_bytes = bytes;
+            last_flush_ns = 0;
+            u32 fence = 0;
+            bool in_flight = false;
+            band_vic_wait_ns = 0;
+            copy_cpu_ns = copy_wall_ns = 0;
+            call_n = call_slow = 0;
+            call_max_ns = call_sum_ns = 0;
+            auto wait_band = [&]() {
+                const u64 tw = armTicksToNs(armGetSystemTick());
+                const bool ok = VicWaitFence(vsyncpt, fence);
+                band_vic_wait_ns += armTicksToNs(armGetSystemTick()) - tw;
+                return ok;
+            };
+            for (u32 b = 0; b < Bands; ++b)
+            {
+                u8 *const dst = g_ind_buf + b * band_bytes;
+                const u64 cw0 = armTicksToNs(armGetSystemTick()), cc0 = ThreadCpuNs();
+                bool copied = true;
+                for (u32 off = 0; off < band_bytes && copied; off += read_piece)
+                {
+                    const u32 n = band_bytes - off < read_piece ? band_bytes - off : read_piece;
+                    copied = TimedRead(dbg, dst + off, base + b * band_bytes + off, n);
+                }
+                if (!copied)
+                {
+                    if (in_flight)
+                    {
+                        static_cast<void>(VicWaitFence(vsyncpt, fence));
+                    }
+                    return false;
+                }
+                copy_wall_ns += armTicksToNs(armGetSystemTick()) - cw0;
+                copy_cpu_ns += ThreadCpuNs() - cc0;
+                const u64 tf = armTicksToNs(armGetSystemTick());
+                armDCacheFlush(dst, band_bytes);
+                last_flush_ns += armTicksToNs(armGetSystemTick()) - tf;
+                /* the previous band's job is normally done by now: it had this band's whole read */
+                if (in_flight && !wait_band())
+                {
+                    return false;
+                }
+                if (!VicBand(b, &fence))
+                {
+                    return false;
+                }
+                in_flight = true;
+            }
+            if (!wait_band())
+            {
+                return false;
+            }
+            if (banded_frames++ == 0)
+            {
+                LogLine("   nvstream: 1080p read in %u bands, each converted while the next is read", Bands);
+            }
+            banded = true;
+        }
         else
         {
             const u32 bytes = ReadBytes();
             last_read_bytes = bytes;
-            for (u32 off = 0; off < bytes; off += ReadPiece)
+            const u64 cw0 = armTicksToNs(armGetSystemTick()), cc0 = ThreadCpuNs();
+            call_n = call_slow = 0;
+            call_max_ns = call_sum_ns = 0;
+            for (u32 off = 0; off < bytes; off += read_piece)
             {
-                const u32 n = bytes - off < ReadPiece ? bytes - off : ReadPiece;
-                if (!DbgRead(dbg, g_ind_buf + off, base + off, n))
+                const u32 n = bytes - off < read_piece ? bytes - off : read_piece;
+                if (!TimedRead(dbg, g_ind_buf + off, base + off, n))
                 {
                     return false;
                 }
             }
+            copy_wall_ns = armTicksToNs(armGetSystemTick()) - cw0;
+            copy_cpu_ns = ThreadCpuNs() - cc0;
             const u64 tf = armTicksToNs(armGetSystemTick());
             armDCacheFlush(g_ind_buf, bytes);
             last_flush_ns = armTicksToNs(armGetSystemTick()) - tf;
@@ -4032,7 +4497,7 @@ struct NvfSession
                 corner ? "1280x720 (handheld)" : "1920x1080 (docked)", samples, corner ? "all zero" : "not all zero",
                 corner ? (mk8_layout ? "the VIC converts the corner 1:1; later frames read only its 3.9 MB"
                                      : "the VIC converts the corner 1:1")
-                       : "the VIC scales it to 1280x720");
+                       : "1080p if the stream allows it, else the VIC scales it to 1280x720");
     }
 
     /* a surface other than 1920x1080 - the VIC samples only
@@ -4103,13 +4568,13 @@ struct NvfSession
             g_strip_src.rect_w = ww;
             g_strip_src.rect_h = wh;
         }
-        g_strip_out = Layout720().out;
+        g_strip_out = Lay().out;
         g_strip_flip = present_flip;
         ON_SCOPE_EXIT
         {
             g_strip_flip = 0;
         };
-        JobCtx vc{vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Layout720().off_cur), slot_vic, 0,
+        JobCtx vc{vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0,
                   0,   0,          0,       SelfSrc};
         vc.out_is_dst_buf = false;
         g_csc_override = std::addressof(NvfBt709);
@@ -4180,7 +4645,12 @@ struct NvfSession
     {
         const u32 ensured = ClockEnsure(PcvModule_NVENC, who);
         *hz = 0;
-        return ensured != 0 && ClockRateOf(PcvModule_NVENC, hz) && *hz != 0;
+        if (ensured == 0 || !ClockRateOf(PcvModule_NVENC, hz) || *hz == 0)
+        {
+            return false;
+        }
+        *hz = NvencClockWatch(*hz, who);
+        return true;
     }
 };
 
@@ -4214,11 +4684,14 @@ const NvfLayout &Layout720()
         NvfW,
         NvfH,
         NvfOut,
+        NvfLuma,
+        NvfChroma,
         NvfOffSetup,
         NvfOffStatus,
         NvfOffRc,
         NvfOffCmd,
         NvfOffBits,
+        NvfBitsSize,
         NvfOffHist,
         NvfOffCur,
         NvfOffCurUV,
@@ -4229,6 +4702,9 @@ const NvfLayout &Layout720()
         NvpOffMeA,
         NvpOffMeB,
         NvpArenaSize,
+        (NvpArenaSize + 0xFFFu) & ~0xFFFu,
+        ((NvpArenaSize + 0xFFFu) & ~0xFFFu) + NvfLuma,
+        ((((NvpArenaSize + 0xFFFu) & ~0xFFFu) + NvfLuma + NvfChroma) + 0xFFFu) & ~0xFFFu,
         nvenc_grc_idr::Setup,
         nvenc_grc_p::Setup,
         nvenc_grc_hdrs::SpsPps,
@@ -4237,25 +4713,102 @@ const NvfLayout &Layout720()
     return L;
 }
 
+/* any size up to 1920x1088. The setups are grc's, resized by
+ * tools/nvenc_replay.py resize_setup (which reproduces grc's own 720p
+ * setups byte for byte at 1280x720). Planes round to 16-row blocks.
+ * The reference and reconstruction buffers are 16x16-tiled luma +
+ * chroma (3 MB covers 1920x1088); MEPRED scales with the macroblock
+ * count (grc: 128 KB for 3600 MBs -> 512 KB each here).
+ *
+ * the rate-control scratch buffer (SET_IO_RC_PROCESS) is 128 KB,
+ * as grc's is (its RC buffer sits 0x20000 below its bitstream buffer
+ * in Run E's jobs). The 720p layout gives it 16 KB and has worked;
+ * Run Q's 1080p job never completed, and this is one of the sizes
+ * that could scale with the picture. */
+constexpr u32 LxRc = 0x2000, LxCmd = 0x22000, LxBits = 0x30000, LxHistMax = 0x185000;
+constexpr u32 LxRefSize = 0x300000, LxMeSize = 0x80000;
+static_assert(sizeof(nvenc_1080p::IdrSetup) == 0x1000 && sizeof(nvenc_1080p::PSetup) == 0x1000);
+static_assert(nvenc_1080p::HistSize <= LxHistMax && 1920u * 1088u * 3u / 2u <= LxRefSize);
+
+NvfLayout MakeLayout(u32 w, u32 h, const u8 *idr, const u8 *p, const u8 *hdrs, u32 hdrs_len)
+{
+    NvfLayout L = {};
+    L.w = w;
+    L.h = h;
+    L.out = OutDesc{w, h, w, vic::PIXFMT_Y8_U8V8_N420, vic::BLK_KIND_GENERIC_16Bx2, 1};
+    L.luma = Nv12LumaBytes(L.out);
+    L.chroma = Nv12ChromaBytes(L.out);
+    L.off_setup = NvfOffSetup;
+    L.off_status = NvfOffStatus;
+    L.off_rc = LxRc;
+    L.off_cmd = LxCmd;
+    L.off_bits = LxBits;
+    L.bits_size = nvenc_1080p::BitsSize;
+    L.off_hist = LxBits + nvenc_1080p::BitsSize;
+    L.off_cur = L.off_hist + LxHistMax;
+    L.off_cur_uv = L.off_cur + L.luma;
+    L.off_ref_out = (L.off_cur_uv + L.chroma + 0xFFF) & ~0xFFFu;
+    L.arena_size = L.off_ref_out + LxRefSize;
+    L.off_setup_p = L.arena_size;
+    L.off_ref_b = L.off_setup_p + 0x1000;
+    L.off_me_a = L.off_ref_b + LxRefSize;
+    L.off_me_b = L.off_me_a + LxMeSize;
+    L.arena_size_p = L.off_me_b + LxMeSize;
+    L.off_cur2 = L.arena_size_p;
+    L.off_cur2_uv = L.off_cur2 + L.luma;
+    L.arena_size_pipe = (L.off_cur2_uv + L.chroma + 0xFFFu) & ~0xFFFu;
+    L.idr_setup = idr;
+    L.p_setup = p;
+    L.hdrs = hdrs;
+    L.hdrs_len = hdrs_len;
+    return L;
+}
+
 /* the VIC writes 1080 rows into planes that are 1088 rows (16-row
  * blocks); NVENC codes all 1088 (nvenc_1080p.h: 1920x1088 surfaces,
- * the only 1080p-class size that completes) and the SPS in
+ * the only 1080p-class size that completes - Run R) and the SPS in
  * SpsPps crops the bottom 8. */
+const NvfLayout &Layout1080()
+{
+    static const NvfLayout L = MakeLayout(1920, 1080, nvenc_1080p::IdrSetup, nvenc_1080p::PSetup, nvenc_1080p::SpsPps,
+                                          static_cast<u32>(sizeof(nvenc_1080p::SpsPps)));
+    return L;
+}
 
 /* ---- : screenshots ----------------------------------------------- */
 
-/* what the session just read into g_ind_buf: the handheld corner, or
- * the whole surface */
-
-// Submit one frame at a time; recover with an IDR after an encode failure.
+/* ---- : the stream; : P frames in it ---------------------------
+ *
+ * game frame -> VIC (BT.709 NV12) -> NVENC -> USB bulk -> PC.
+ *
+ * Each frame goes out as one SFTR packet, the transport - proved:
+ * a 32-byte header in its own transfer (a short packet the host reads
+ * on its own), then the payload posted asynchronously, so frame N's
+ * transfer runs while frame N+1 is captured and encoded. flags bit 1
+ * marks an H.264 payload: SPS + PPS + one slice, a complete Annex-B
+ * access unit; bit 2  marks an IDR. Every packet carries the
+ * parameter sets (a few dozen bytes), so a receiver can start at any
+ * IDR. idr_pic_id alternates 0/1 as H.264 requires of consecutive IDR
+ * pictures. kind carries the frame number; stride, unused for H.264,
+ * carries the console-side age of the frame in us (: queueBuffer ->
+ * header sent), which raw-view reports as the console's latency.
+ *
+ * nvgop=N : an IDR every N frames and grc's P job in between, with
+ * the references and MEPRED buffers ping-ponging as in grc's own jobs
+ * (Run E) and nvp. Run J's nvp decoded IPPP... cleanly; its "drift" was
+ * a one-frame offset in the probe (see TryNvencPFrames). Any encode
+ * error forces the next frame to be an IDR, so a bad frame can never
+ * become a reference. At the end the last frame's VIC planes are saved
+ * with its frame number: the PC decodes the recording and compares, a
+ * drift test at the end of a long P chain. */
 StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvmap_fd, u32 cmd_handle, u32 vsyncpt,
                          u32 cfg_addr, const GameSurface *geo, bool composed)
 {
     VicStage("ns:1");
     g_source_epoch.fetch_add(1, std::memory_order_relaxed);
-    /* true mode streams until the viewer or the game goes away */
+    /* the stream runs until the viewer or the game goes away */
     constexpr u32 nframes = ~0u;
-    /* true progress every ~20 s, with per-window timings, so a
+    /* progress every ~20 s, with per-window timings, so a
      * mid-run change (a clock, a scene) shows up in the log */
     const u32 progress_every = 1200;
     const u8 qp = static_cast<u8>(g_nvstream_qp < 10 ? 10 : (g_nvstream_qp > 40 ? 40 : g_nvstream_qp));
@@ -4272,14 +4825,11 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     }
     LogLine("   ---- LIVE H.264 STREAM: until the viewer or the game goes, %s%u, QP %u ----",
             gop != 0 ? "an IDR every " : "IDR-only", gop, qp);
-
     if (g_stream_stage[0] == nullptr || g_stream_stage[1] == nullptr)
     {
         LogLine("   nvstream: no stage buffers");
         return StreamEnd::Failed;
     }
-    /* a viewer on the network takes this stream (docked, there is
-     * no USB at all); the transport functions follow g_tx_net */
     /* the receiver should already be running; give a late one 5 s */
     for (u32 t = 0; t < 50 && !UsbReady(); ++t)
     {
@@ -4287,7 +4837,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     }
     if (!UsbReady())
     {
-        LogLine("   nvstream: USB not Configured (no host, or \"usb\" absent from the arm file) - not streaming");
+        LogLine("   nvstream: USB not Configured (no host) - not streaming");
         VicStage("ns:no_usb");
         return StreamEnd::ViewerGone;
     }
@@ -4306,8 +4856,8 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     /* the first frame decides the size. A 1280x720 picture in the
      * corner of the 1920x1080 surface (handheld) streams at 720p; full
      * 1920x1080 content (docked, or a game told it is docked) streams
-     * at native 1080p (measured at 10.5 ms of work per 1080p
-     * frame). "cap720" in the arm file keeps the old downscale. */
+     * at native 1080p -  Run S measured 10.5 ms of work per 1080p
+     * frame. */
     if (!composed)
     {
         u64 rn = 0;
@@ -4319,48 +4869,62 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         }
         s.Decide("nvstream");
     }
-    /* any 1920x1080 surface, not only MK8's layout.
-     */
+    const bool fits1080 = g_ind_size >= NvfArenaBase + Layout1080().arena_size_pipe;
     /* a surface other than 1920x1080 stays at 720p even when
      * more than 1280x720 of it is shown - SMO docked (1600x900, dynamic
      * resolution below that) at 1080p looked no better than 720p at the
      * same bitrate, and cost fps and a frame of latency (Run v0713-smo2) */
-    const NvfLayout &L = Layout720();
+    /* 1080p only for the USB bridge: a Wi-Fi viewer's ~10 Mbps budget looks no better at 1080p (Run v0713-smo2).
+     * Decided when the stream starts; a Wi-Fi viewer joining later gets the 1080p stream until the next start. */
+    const bool usb_only = !CaptureVideoUsesDirectDelivery();
+    const bool full1080 = usb_only && !s.corner && s.src.w == 1920 && s.src.h == 1080 && fits1080;
+    if (usb_only && !s.corner && s.src.w == 1920 && s.src.h == 1080 && !fits1080)
+    {
+        LogLine("   nvstream: 1080p needs %zu KB of capture region, have %zu KB - scaling to 720p",
+                (NvfArenaBase + Layout1080().arena_size_pipe) / 1024, g_ind_size / 1024);
+    }
+    s.lay = full1080 ? std::addressof(Layout1080()) : nullptr;
+    const NvfLayout &L = s.Lay();
     /* at 1080p one encode stays in flight while the next frame is
      * read and converted into the other picture (Run T2: read 12.4 +
      * VIC 2.2 + NVENC 5.6 ms, run one after another = 37 fps). It costs
      * about a frame of latency, so 720p (which fits 16.7 ms as it is)
      * keeps the sequential path. */
+    const bool pipe = full1080;
     s.arena_size =
-        (gop != 0 ? L.arena_size_p : L.arena_size); /* same base: past both stream stages */
+        pipe ? L.arena_size_pipe : (gop != 0 ? L.arena_size_p : L.arena_size); /* same base: past both stream stages */
     LogLine("   nvstream: encoding %ux%u%s%s", L.w, L.h,
-            (s.corner ? " (the handheld picture, 1:1)" : " (the VIC scales the picture)"),
-            "");
+            full1080 ? " (1920x1088 coded, SPS-cropped)"
+                     : (s.corner ? " (the handheld picture, 1:1)" : " (the VIC scales the picture)"),
+            pipe ? "; pipelined: the next frame is read while this one encodes" : "");
     if (!s.Open(vfd, nvmap_fd, cmd_handle, vsyncpt, cfg_addr, "nvstream"))
     {
         VicStage("ns:open_FAILED");
         return g_engine_wedged ? StreamEnd::EngineStall : StreamEnd::Failed;
     }
+    g_streaming_now.store(true, std::memory_order_relaxed);
     SetViewerReason(ViewerReason_None);
-
+    CpuClockHold("stream start");
+    VideoClockHold("stream start");
     ON_SCOPE_EXIT
     {
+        g_streaming_now.store(false, std::memory_order_relaxed);
+        CpuClockRelease("stream end");
+        NsMark(NsIdle);
         UsbByeStop();
     };
-    // P frames use QP+2 and temporal motion hints; IDR frames retain the current base QP.
-    /* the QP this stream codes at now - the quality setting, or
-     * higher while the network rate control needs it (below) */
-
+    // P frames use QP+2 and the temporal motion hint; IDR frames keep the current base QP.
     u8 cur_qp = NxrpBitrate::InitialQp;
     const HwRcConfig hwrc{};
+    /* What both setups are written with. The rate control keeps one state across IDR and P jobs, so a keyframe
+     * set up with a smaller CPB than the P frames before it finds the buffer over-full. */
+    HwRcConfig hwrc_used = hwrc;
     bool hwrc_on = true;
     u32 hwrc_bps = NxrpBitrate::TargetBps;
-    u32 hwrc_errs = 0, hwrc_n = 0, hwrc_qp_sum = 0, hwrc_qp_min = 255, hwrc_qp_max = 0;
-    int hwrc_hrd = 0;
-    {
-        LogLine("   nvstream: hardware rate control: fps %u, CPB %u ms, QP %u-%u, start %u, GOP %u",
-                hwrc.fps, hwrc.cpb_ms, hwrc.min_qp, hwrc.max_qp, hwrc.start_qp, hwrc.gop);
-    }
+    u32 hwrc_errs = 0;
+    const u32 hwrc_mbs = (L.w / 16) * (L.h / 16);
+    LogLine("   nvstream: hardware rate control: fps %u, CPB %u ms, QP %u-%u, start %u, GOP %u", hwrc.fps, hwrc.cpb_ms,
+            hwrc.min_qp, hwrc.max_qp, hwrc.start_qp, hwrc.gop);
     auto prep_p = [&]() {
         u8 *ps = s.x.a + L.off_setup_p;
         std::memcpy(ps, L.p_setup, 0x1000);
@@ -4369,9 +4933,8 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         ps[SetupRcQpI] = pq;
         if (hwrc_on)
         {
-            ApplyHwRc(ps, hwrc, hwrc_bps);
+            ApplyHwRc(ps, hwrc_used, hwrc_bps, hwrc_mbs);
         }
-
         const auto *pic = reinterpret_cast<const nvenc_h264_drv_pic_setup_s *>(ps);
         const u32 mo = pic->pic_control.me_control_offset;
         if (mo != 0 && mo + sizeof(nvenc_h264_me_control_s) <= 0x1000)
@@ -4382,7 +4945,6 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             me->predsrc.self_temporal_refine = 1;
             me->predsrc.self_temporal_stamp_l0 = 1; /* the 9-point shape around it */
         }
-
         armDCacheFlush(ps, 0x1000);
     };
     if (gop != 0)
@@ -4397,12 +4959,20 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         return StreamEnd::Failed;
     }
     s.SetSetupByte(SetupRcQpI, cur_qp);
+    bool usb_rate = !CaptureVideoUsesDirectDelivery();
     auto hwrc_apply = [&]() {
         if (!hwrc_on)
         {
             return;
         }
-        ApplyHwRc(s.x.a + L.off_setup, hwrc, hwrc_bps);
+        hwrc_used = hwrc;
+        if (usb_rate)
+        {
+            hwrc_used.min_qp = hwrc_used.min_qp < UsbMinQp ? hwrc_used.min_qp : UsbMinQp;
+            const u32 usb_cpb_ms = UsbCpbMs(hwrc_bps);
+            hwrc_used.cpb_ms = hwrc_used.cpb_ms < usb_cpb_ms ? hwrc_used.cpb_ms : usb_cpb_ms;
+        }
+        ApplyHwRc(s.x.a + L.off_setup, hwrc_used, hwrc_bps, hwrc_mbs);
         armDCacheFlush(s.x.a + L.off_setup, 0x1000);
         if (gop != 0)
         {
@@ -4411,9 +4981,10 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     };
     if (hwrc_on)
     {
-        hwrc_bps = (CaptureVideoUsesDirectDelivery()) && CaptureVideoBudgetBps() != 0
-                       ? CaptureVideoBudgetBps()
-                       : NxrpBitrate::TargetBps;
+        hwrc_bps = usb_rate ? g_usb_rate.Current()
+                            : CaptureVideoBudgetBps() != 0
+                                  ? CaptureVideoBudgetBps()
+                                  : NxrpBitrate::TargetBps;
         hwrc_apply();
     }
 
@@ -4427,21 +4998,17 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     u32 size_changes = 0;
     g_vic_quiet = true;
     u32 parity = 0, urb = 0, sent = 0, errs = 0, dropped = 0, done = 0, clock_fixes = 0;
-    /* game audio rides along while this stream runs */
-
     u32 idrs = 0, pos = 0, n_i = 0, n_p = 0;
     bool pending = false, stalled = false, need_idr = true;
-    bool said_long_gop = false;
+    bool said_long_gop = false; /*  */
     u32 key_requests = 0;
-    g_viewer_key_request.store(false, std::memory_order_relaxed);
- /* it starts with one anyway */
-    SizeCheck size_check(s.corner); /* the 720p/1080p check */
-    /* the network rate control's state, and what it did per window */
+    g_viewer_key_request.store(false, std::memory_order_relaxed); /* it starts with one anyway */
+    SizeCheck size_check(s.corner); /* the 720p/1080p check, shared with the webcam */
     const char *why = "all frames sent";
     StreamEnd end = StreamEnd::Done;
     u64 s_read = 0, s_vic = 0, s_enc = 0, s_copy = 0, s_usb = 0, s_bytes = 0, m_work = 0, m_bytes = 0;
     u64 s_bytes_i = 0, s_bytes_p = 0, s_age = 0, m_age = 0;
-    /* A single 320 ms frame gave no way to say where the time went. Keep
+    /* Run K had one 320 ms frame and no way to say where. Keep
      * each stage's maximum, and the breakdown of the first stalls
      * (work > 50 ms), logged with the progress lines, not in the loop. */
     u64 m_read = 0, m_vic = 0, m_enc = 0, m_copy = 0, m_usbw = 0;
@@ -4458,15 +5025,17 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     const u32 q0 = g_queue_count.load(std::memory_order_relaxed);
     const u64 loop_t0 = armTicksToNs(armGetSystemTick());
     NxrpBitrate tcp_rate(loop_t0);
-    const u32 budget = CaptureVideoUsesDirectDelivery() ? CaptureVideoBudgetBps() : NxrpBitrate::TargetBps;
-    if (budget)
-        tcp_rate.SetTargetBps(budget);
-    LogLine(
-        "video target %u bps; aggregate plan 10000000 bps, 10 percent headroom, PCM reserved; shared payload pacer active",
-        tcp_rate.VideoTargetBps());
-    LogLine("NX-Remote-Play bitrate target %u bps, initial QP %u",
-            tcp_rate.VideoTargetBps(), cur_qp);
-
+    {
+        const u32 budget = CaptureVideoUsesDirectDelivery() ? CaptureVideoBudgetBps()
+                           : usb_rate                       ? g_usb_rate.Current()
+                                                            : NxrpBitrate::TargetBps;
+        if (budget)
+            tcp_rate.SetTargetBps(budget);
+        LogLine(
+            "video target %u bps; aggregate plan 10000000 bps, 10 percent headroom, PCM reserved; shared payload pacer active",
+            tcp_rate.VideoTargetBps());
+        LogLine("NX-Remote-Play bitrate target %u bps, initial QP %u", tcp_rate.VideoTargetBps(), cur_qp);
+    }
     if (composed)
         tcp_rate.SetDemandFps(30);
     u64 tcp_pace_ns = 0, tcp_pace_max_ns = 0;
@@ -4486,11 +5055,23 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         bool is_idr;
         u32 pos;
         u64 present_ns, rn, vic_ns, t0, t1, flush_ns;
+        u64 copy_cpu_ns = 0, copy_wall_ns = 0;
+        u64 call_max_ns = 0;
+        u32 call_n = 0, call_slow = 0;
     };
     u64 w_read = 0, w_flush = 0, w_vic = 0, w_enc = 0, w_fence0 = 0;
+    /* keyframes per window: a starved one shows as a small minimum at a high QP */
+    u32 w_idr_n = 0, w_idr_min = ~0u, w_idr_max = 0, w_idr_qp = 0, w_p_n = 0, w_p_qp = 0;
+    /* Diagnostic: a frame sent more than 45 ms after the one before it (at 30 fps the gap is 33 ms). The
+     * present gap tells a late game present or a skipped one from our own pipeline being late. */
+    u64 late_prev_sent = 0, late_prev_present = 0, w_copy_cpu = 0, w_copy_wall = 0, w_call_max = 0;
+    u32 w_calls = 0, w_calls_slow = 0;
+    u32 late_n = 0, late_logged = 0;
     u32 w_n = 0, w_sent0 = 0, w_fwait0 = 0, w_ready0 = 0, w_waited0 = 0, w_drop0 = 0;
     u64 w_t0 = armTicksToNs(armGetSystemTick());
     InFlight fl = {};
+    const u32 curs[2] = {L.off_cur, L.off_cur2};
+    const u32 curs_uv[2] = {L.off_cur_uv, L.off_cur2_uv};
     auto log_stalls = [&]() {
         const u32 upto = n_stalls < 8 ? n_stalls : 8;
         for (; n_stalls_logged < upto; ++n_stalls_logged)
@@ -4501,7 +5082,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
                 k.frame, static_cast<unsigned long long>(k.at_ms), k.read_us, k.vic_us, k.enc_us, k.usbw_us, k.copy_us);
         }
     };
-    /* the console-side age of what was sent, per A/B half */
+    u32 early_collects = 0;
     /* where a frame's console age goes, per log window -
      * present -> copied (queue + GPU fence + the copy), -> submitted
      * (VIC, setup), -> noticed encoded, -> sent */
@@ -4513,6 +5094,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         const u64 w0 = armTicksToNs(armGetSystemTick());
         nvenc_pic_stat_s st = {};
         u64 en = 0;
+        NsMark(NsEncodeWait);
         const int r = NvfWaitDone(s.x, f.pic, f.fence, f.t_submit, std::addressof(st), std::addressof(en));
         if (r == 2)
         {
@@ -4551,39 +5133,19 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             }
             return false;
         }
-        if (hwrc_on)
-        {
-            hwrc_qp_sum += st.avgQP;
-            hwrc_hrd = st.hrdFullness;
-            if (st.actual_min_qp_used < hwrc_qp_min)
-            {
-                hwrc_qp_min = st.actual_min_qp_used;
-            }
-            if (st.actual_max_qp_used > hwrc_qp_max)
-            {
-                hwrc_qp_max = st.actual_max_qp_used;
-            }
-            if (++hwrc_n >= 60)
-            {
-                LogLine("   nvstream: hwrc avgQP %u (min %u max %u) HRD fullness %d, target %u bps", hwrc_qp_sum / hwrc_n,
-                        hwrc_qp_min, hwrc_qp_max, hwrc_hrd, hwrc_bps);
-                hwrc_n = hwrc_qp_sum = hwrc_qp_max = 0;
-                hwrc_qp_min = 255;
-            }
-        }
         if (f.is_idr)
         {
             ++idrs;
             need_idr = false;
         }
         tcp_rate.Add(bytes + static_cast<u32>(HdrsLen), f.is_idr);
-
         pos = f.pos + 1;
 
         /* the previous transfer has had this whole frame to finish in */
         if (pending)
         {
             size_t got = 0;
+            NsMark(NsDeliveryWait);
             if (!UsbWaitAsync(urb, std::addressof(got)))
             {
                 pending = false;
@@ -4594,16 +5156,12 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             ++sent;
             pending = false;
         }
-        /* the game audio since the last frame, as its own packet -
-         * nothing else is in flight on the endpoint at this point.
-         * flags bit 3: 16-bit stereo PCM; width = rate, height = channels. */
         const u64 t4 = armTicksToNs(armGetSystemTick());
         armDCacheFlush(s.x.a + L.off_bits, bytes);
         std::memcpy(g_stream_stage[parity] + HdrsLen, s.x.a + L.off_bits, bytes);
         const u32 payload = static_cast<u32>(HdrsLen + bytes);
         const u64 t5 = armTicksToNs(armGetSystemTick());
         const u64 age = (f.present_ns != 0 && t5 > f.present_ns) ? t5 - f.present_ns : 0;
-
         if (age != 0 && f.t1 > f.present_ns && f.t_submit >= f.t1 && w0 >= f.t_submit && t5 >= w0)
         {
             sp_copied += f.t1 - f.present_ns;
@@ -4624,6 +5182,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         h.kind = f.i; /* frame number */
         std::memcpy(g_usb_hdr, std::addressof(h), sizeof(h));
         size_t hs = 0;
+        NsMark(NsSubmit);
         if (!UsbSendBuffer(g_usb_hdr, sizeof(SftHdrWire), std::addressof(hs)))
         {
             why = "USB header send failed (viewer gone?)";
@@ -4639,8 +5198,32 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         pending = true;
         parity ^= 1;
         const u64 t6 = armTicksToNs(armGetSystemTick());
-        /* M86b: a USB wait this long means the reader changed (for example a
-         * viewer reopened inside the 5 s timeout and joined mid-GOP).
+        if (late_prev_sent != 0 && t6 - late_prev_sent > UINT64_C(45000000))
+        {
+            ++late_n;
+            if (late_logged < 20)
+            {
+                ++late_logged;
+                const u64 pgap = f.present_ns > late_prev_present && late_prev_present != 0 ? f.present_ns - late_prev_present : 0;
+                LogDev("   nvstream: late send frame %u (pos %u%s, %u B): %llu ms after the last; present gap %llu ms, age %llu ms; copy CPU %llu of %llu us, %u calls, %u over 5 ms, longest %llu us; read %llu VIC %llu NVENC wait %llu USB wait %llu post %llu us",
+                        f.i, f.pos, f.is_idr ? " IDR" : "", bytes, static_cast<unsigned long long>((t6 - late_prev_sent) / 1000000),
+                        static_cast<unsigned long long>(pgap / 1000000), static_cast<unsigned long long>(age / 1000000),
+                        static_cast<unsigned long long>(f.copy_cpu_ns / 1000), static_cast<unsigned long long>(f.copy_wall_ns / 1000),
+                        f.call_n, f.call_slow, static_cast<unsigned long long>(f.call_max_ns / 1000),
+                        static_cast<unsigned long long>(f.rn / 1000), static_cast<unsigned long long>(f.vic_ns / 1000),
+                        static_cast<unsigned long long>(enc_wait / 1000), static_cast<unsigned long long>((t4 - t3) / 1000),
+                        static_cast<unsigned long long>((t6 - t5) / 1000));
+            }
+        }
+        late_prev_sent = t6;
+        late_prev_present = f.present_ns;
+        w_copy_cpu += f.copy_cpu_ns;
+        w_copy_wall += f.copy_wall_ns;
+        w_calls += f.call_n;
+        w_calls_slow += f.call_slow;
+        w_call_max = f.call_max_ns > w_call_max ? f.call_max_ns : w_call_max;
+        /* M86b: a USB wait this long means the reader changed (Run L:
+         * a viewer reopened inside the 5 s timeout and joined mid-GOP).
          * Start the next frame from an IDR so it decodes at once. */
         if ((t4 - t3) > UINT64_C(500000000) || (t6 - t5) > UINT64_C(500000000))
         {
@@ -4664,11 +5247,17 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         {
             s_bytes_i += bytes;
             ++n_i;
+            ++w_idr_n;
+            w_idr_min = bytes < w_idr_min ? bytes : w_idr_min;
+            w_idr_max = bytes > w_idr_max ? bytes : w_idr_max;
+            w_idr_qp += st.avgQP;
         }
         else
         {
             s_bytes_p += bytes;
             ++n_p;
+            ++w_p_n;
+            w_p_qp += st.avgQP;
         }
         s_age += age;
         if (age > m_age)
@@ -4723,8 +5312,20 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
 
     /* while Capture waits for the GPU to finish the next frame,
      * collect and send the previous one as soon as its encode is done
-     * (fences averaged 4.7 ms of otherwise idle waiting) */
-
+     * (Run U: fences avg 4.7 ms of otherwise idle waiting) */
+    bool hook_stop = false;
+    auto hook = [&]() -> bool {
+        if (!fl.active || !NvfPollDone(s.x, fl.pic, fl.fence))
+        {
+            return false;
+        }
+        if (collect(fl))
+        {
+            hook_stop = true;
+        }
+        ++early_collects;
+        return true;
+    };
     /* the overlay's fps readout, refreshed about once a second */
     u64 o_t0 = loop_t0;
     u32 o_q0 = q0;
@@ -4733,6 +5334,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         u64 rn = 0;
         u32 sg = 0;
         u64 t0 = armTicksToNs(armGetSystemTick());
+        NsMark(NsTop);
         {
             if (NxrpSourceDone())
             {
@@ -4753,17 +5355,22 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             end = StreamEnd::Disabled;
             break;
         }
-
         if ((i & 7) == 0 && UsbViewerSaidBye())
         {
             why = "the viewer closed";
             end = StreamEnd::ViewerGone;
             break;
         }
-        /* exp/detach-on-home: game stopped presenting (HOME / SwitchU).
-         * End the session so we are not holding a debug attach through
-         * the Album/vi ; RunLive reattaches on the next present. */
-        /* streaming the HOME menu and a game comes to the front */
+        /* a guessed buffer that never matched is most likely texture memory: look for the swapchain again
+         * rather than stream it, a few times per game process */
+        if (!composed && g_locate_guess_risky && s.sep && !s.sep_matched && g_guess_restarts < 5 &&
+            armTicksToNs(armGetSystemTick()) - loop_t0 > UINT64_C(3000000000))
+        {
+            ++g_guess_restarts;
+            why = "the guessed picture buffers did not match in 3 s - looking for the swapchain again";
+            end = StreamEnd::Reconfigure;
+            break;
+        } /*  */
         // collect the previous encode before waiting for transport
         // credit. Wait BEFORE reading a raw frame or encoding its P-frame:
         // skipped presents are safe; throwing away encoded references is not.
@@ -4773,6 +5380,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             {
                 break;
             }
+            NsMark(NsPacing);
             const u64 pace_begin = armTicksToNs(armGetSystemTick());
             bool pace_stop = false;
             while (!CaptureVideoCanProduce())
@@ -4805,7 +5413,6 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
                     pace_stop = true;
                     break;
                 }
-
                 os::SleepThread(TimeSpan::FromMilliSeconds(1));
             }
             const u64 pace_ns = armTicksToNs(armGetSystemTick()) - pace_begin;
@@ -4832,6 +5439,8 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         }
         if (t0 - o_t0 >= UINT64_C(1000000000))
         {
+            CpuClockHold("re-ensure");   /* once a second: again if the OS lowered it */
+            VideoClockHold("re-ensure");
             const u32 qn = g_queue_count.load(std::memory_order_relaxed);
             if (!composed && qn > o_q0)
             {
@@ -4841,15 +5450,31 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             o_t0 = t0;
             o_q0 = qn;
         }
-
+        const bool early = pipe; /* early collection (PR #12) */
+        s.early_poll = early;
+        if (pipe && fl.active)
+        {
+            s.idle_work = {[](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook)};
+        }
         const u32 dropped_before = dropped;
+        s.band_cur = pipe ? curs[i & 1] : 0;
+        s.banded = false;
         const bool got = s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped));
-         /* NVENC done during the copy: send before the VIC */
-        if ((got && !composed))
+        if (got && early)
+        {
+            s.idle_work.Poll();
+        } /* NVENC done during the copy: send before the VIC */
+        s.idle_work = {};
+        s.early_poll = false;
+        if (hook_stop)
+        {
+            break;
+        }
+        if (got && !composed)
             NxrpGameFrameCaptured(dropped - dropped_before);
         if (!got)
         {
-            if ((!composed) && !HybridGameFocused())
+            if (!composed && !HybridGameFocused())
             {
                 why = "game focus/presents ended; switch to composed";
                 end = StreamEnd::Reconfigure;
@@ -4863,15 +5488,15 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         }
         const u64 present_ns = armTicksToNs(s.present_tick);
         const u64 t1 = armTicksToNs(armGetSystemTick());
-
-        if (!s.Vic("ns:vic", L.off_cur))
+        /* pipelined, frame i goes to the picture frame i-1 is NOT being encoded from */
+        const u32 k = pipe ? (i & 1) : 0;
+        NsMark(NsVic);
+        if (!s.banded && !s.Vic("ns:vic", curs[k]))
         {
             why = "VIC did not complete";
             end = StreamEnd::Failed;
             break;
         }
-        /* a screenshot from the frame just read (the stream
-         * pauses while the PNG is written, ~0.5 s) */
         const u64 t2 = armTicksToNs(armGetSystemTick());
 
         /* collect frame i-1 before touching the setups or the bitstream */
@@ -4880,48 +5505,32 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             break;
         }
 
-        /* this frame's place in the GOP: 0 is an IDR */
-        /* Network rate control. Docked 1080p on Wi-Fi:
-         * the link carried 20-29 Mbps; a fast race at Medium wants
-         * ~40, so frames queued - 7-30 fps and 100-350 ms of delay.
-         * Every 12 frames: the sender busy most of the time means the
-         * link is full - code coarser (QP up, faster the fuller);
-         * mostly idle, step back towards the chosen quality. Both
-         * setups change only here, between encodes. */
-        u8 nq = cur_qp;
-        u32 bps = 0;
-        const u64 now_ns = armTicksToNs(armGetSystemTick());
-        if (CaptureVideoUsesDirectDelivery() && now_ns - tcp_budget_sample >= 200000000ULL)
+        /* this frame's place in the GOP: 0 is an IDR. The rate control changes both setups only here,
+         * between encodes. */
+        NsMark(NsRate);
         {
-            tcp_budget_sample = now_ns;
-            const u32 budget = CaptureVideoBudgetBps();
-            if (budget && budget != tcp_rate.VideoTargetBps())
+            u8 nq = cur_qp;
+            u32 bps = 0;
+            const u64 now_ns = armTicksToNs(armGetSystemTick());
+            if (now_ns - tcp_budget_sample >= 200000000ULL)
             {
-                tcp_rate.SetTargetBps(budget);
-                LogLine("video target changed to %u bps; common encode budget", budget);
-                if (hwrc_on)
+                tcp_budget_sample = now_ns;
+                const bool usb_now = !CaptureVideoUsesDirectDelivery();
+                const u32 budget = usb_now ? g_usb_rate.Target(now_ns, sent, dropped) : CaptureVideoBudgetBps();
+                if (budget && (budget != tcp_rate.VideoTargetBps() || usb_now != usb_rate))
                 {
-                    hwrc_bps = tcp_rate.VideoTargetBps();
-                    hwrc_apply();
+                    usb_rate = usb_now;
+                    tcp_rate.SetTargetBps(budget);
+                    LogLine("video target changed to %u bps; %s", budget,
+                            usb_now ? "USB bridge only" : "common encode budget");
+                    if (hwrc_on)
+                    {
+                        hwrc_bps = tcp_rate.VideoTargetBps();
+                        hwrc_apply();
+                    }
                 }
             }
-        }
-        if (!hwrc_on && tcp_rate.StepBurst(now_ns, cur_qp, std::addressof(nq)) && nq != cur_qp)
-        {
-            cur_qp = nq;
-            s.SetSetupByte(SetupRcQpI, cur_qp);
-            if (gop != 0)
-            {
-                prep_p();
-            }
-        }
-        if (tcp_rate.Step(now_ns, cur_qp, std::addressof(nq), std::addressof(bps)))
-        {
-            LogLine(
-                "NX-Remote-Play bitrate: %u bps, target %u; QP %u -> %u; burst cuts %u peak %u bps",
-                bps, tcp_rate.VideoTargetBps(), cur_qp,
-                nq, tcp_rate.LastBurstCuts(), tcp_rate.LastBurstPeakBps());
-            if (!hwrc_on && nq != cur_qp)
+            if (!hwrc_on && tcp_rate.StepBurst(now_ns, cur_qp, std::addressof(nq)) && nq != cur_qp)
             {
                 cur_qp = nq;
                 s.SetSetupByte(SetupRcQpI, cur_qp);
@@ -4930,10 +5539,21 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
                     prep_p();
                 }
             }
+            if (tcp_rate.Step(now_ns, cur_qp, std::addressof(nq), std::addressof(bps)))
+            {
+                if (!hwrc_on && nq != cur_qp)
+                {
+                    cur_qp = nq;
+                    s.SetSetupByte(SetupRcQpI, cur_qp);
+                    if (gop != 0)
+                    {
+                        prep_p();
+                    }
+                }
+            }
+            // one target owns congestion/recovery. Intentional
+            // token pacing must not trigger the old wall-busy QP loop.
         }
-        // one target owns congestion/recovery. Intentional
-        // token pacing must not trigger the old wall-busy QP loop.
-
         /* the viewer asked for one (a new decoder, a recording
          * starting). Over TCP nothing is lost, so a keyframe is only
          * for such a start: to a viewer that asks, the network sends
@@ -4945,10 +5565,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             need_idr = true;
             ++key_requests;
         }
-        const u32 gop_now = ((((CaptureVideoUsesDirectDelivery())))) &&
-                                    gop != 0
-                                ? 240
-                                : gop;
+        const u32 gop_now = CaptureVideoUsesDirectDelivery() && gop != 0 ? 240 : gop;
         if (gop_now != gop && !said_long_gop)
         {
             said_long_gop = true;
@@ -4961,8 +5578,8 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         NvfJob j;
         j.setup = L.off_setup;
         j.ref_out = refs[pos & 1];
-        j.cur = L.off_cur;
-        j.cur_uv = L.off_cur_uv;
+        j.cur = curs[k];
+        j.cur_uv = curs_uv[k];
         j.control = hwrc_on ? NvfControlHwRc : NvfControlConstQp;
         if (pos == 0)
         {
@@ -4980,7 +5597,16 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             j.me_in = mes[(pos - 1) & 1];
             j.me_out = mes[pos & 1];
         }
-        fl = InFlight{true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns};
+        /* a banded read: report the copy as read and the band waits as VIC */
+        const u64 vic_part = s.banded ? s.band_vic_wait_ns : t2 - t1;
+        const u64 read_part = s.banded && rn > s.band_vic_wait_ns ? rn - s.band_vic_wait_ns : rn;
+        fl = InFlight{true, i, pic++, 0, 0, pos == 0, pos, present_ns, read_part, vic_part, t0, t1, s.last_flush_ns};
+        fl.copy_cpu_ns = s.copy_cpu_ns;
+        fl.copy_wall_ns = s.copy_wall_ns;
+        fl.call_max_ns = s.call_max_ns;
+        fl.call_n = s.call_n;
+        fl.call_slow = s.call_slow;
+        NsMark(NsEncodeSubmit);
         if (NvfSubmit(s.x, fl.pic, j, std::addressof(fl.fence), std::addressof(fl.t_submit)) != 0)
         {
             fl.active = false;
@@ -4988,7 +5614,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
             end = StreamEnd::Failed;
             break;
         }
-        if (collect(fl))
+        if (!pipe && collect(fl))
         {
             break;
         }
@@ -5000,6 +5626,7 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         if (s.size_check_ok)
         {
             const s32 sl = g_queue_slot.load(std::memory_order_relaxed);
+            NsMark(NsSizeCheck);
             if (const char *r = size_check.Step(dbg, s.SlotAddr(slot_base, sl), sl, s.src.stride_px, s.src.blk_h_log2))
             {
                 ++size_changes;
@@ -5008,11 +5635,12 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
                 break;
             }
         }
-        /* every ~10 s (~60 s true): the clock (re-ensured if it fell)
+        /* every ~20 s: the clock (re-ensured if it fell)
          * and a progress line, so a stream that dies midway says how
          * far it got */
         if ((i + 1) % progress_every == 0)
         {
+            NsMark(NsProgress);
             log_stalls();
             {
                 const u64 wn = armTicksToNs(armGetSystemTick());
@@ -5021,10 +5649,10 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
                 const u64 wfps = wn > w_t0 ? static_cast<u64>(sent - w_sent0) * UINT64_C(10000000000) / (wn - w_t0) : 0;
                 {
                     u32 cpu_hz = 0, emc_hz = 0;
-                    static_cast<void>(ClockRateOf(0x40000001u /* CPU */, std::addressof(cpu_hz)));
+                    static_cast<void>(ClockRateOf(PcvModule_Cpu, std::addressof(cpu_hz)));
                     static_cast<void>(ClockRateOf(0x40000039u /* EMC */, std::addressof(emc_hz)));
                     const u32 sn = sp_n ? sp_n : 1;
-                    LogLine(
+                    LogDev(
                         "   nvstream age split avg us: present->copied %llu, ->submitted %llu, ->encoded %llu, ->sent %llu (%u frames); CPU %u MHz, memory %u MHz",
                         static_cast<unsigned long long>(sp_copied / sn / 1000),
                         static_cast<unsigned long long>(sp_submit / sn / 1000),
@@ -5035,14 +5663,35 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
                 }
                 LogLine(
                     "   nvstream window: %llu.%llu fps sent; per frame avg us: read %llu (flush %llu of it)  VIC %llu  NVENC wait %llu  GPU fence %llu; "
-                    "presents: %u already drawn, %u waited for, %u skipped",
+                    "presents: %u already drawn, %u waited for, %u skipped; clocks VIC %u NVENC %u MHz",
                     static_cast<unsigned long long>(wfps / 10), static_cast<unsigned long long>(wfps % 10),
                     static_cast<unsigned long long>(w_read / wd / 1000),
                     static_cast<unsigned long long>(w_flush / wd / 1000),
                     static_cast<unsigned long long>(w_vic / wd / 1000),
                     static_cast<unsigned long long>(w_enc / wd / 1000),
                     static_cast<unsigned long long>(fw ? (s.fence_wait_sum - w_fence0) / fw / 1000 : 0),
-                    s.pick_ready - w_ready0, s.pick_waited - w_waited0, dropped - w_drop0);
+                    s.pick_ready - w_ready0, s.pick_waited - w_waited0, dropped - w_drop0, ClockVicHz() / 1000000,
+                    ClockNvencHz() / 1000000);
+                if (w_idr_n != 0)
+                {
+                    LogDev("   nvstream keyframes: %u this window, %u-%u B, avg QP %u (P frames avg QP %u)", w_idr_n,
+                            w_idr_min, w_idr_max, w_idr_qp / w_idr_n, w_p_n ? w_p_qp / w_p_n : 0);
+                }
+                /* the shipping summary of the late-frame and copy diagnostics (the detail is LogDev) */
+                LogLine("   nvstream: %u frame(s) sent over 45 ms after the one before; frame copies on the CPU %llu%% of their %llu ms",
+                        late_n, static_cast<unsigned long long>(w_copy_wall ? w_copy_cpu * 100 / w_copy_wall : 0),
+                        static_cast<unsigned long long>(w_copy_wall / 1000000));
+                w_copy_cpu = w_copy_wall = 0;
+                if (w_calls != 0)
+                {
+                    LogDev("   nvstream: copy calls this window: %u KB pieces, %u calls, %u over 5 ms, longest %llu ms",
+                            s.read_piece / 1024, w_calls, w_calls_slow, static_cast<unsigned long long>(w_call_max / 1000000));
+                }
+                w_calls = w_calls_slow = 0;
+                w_call_max = 0;
+                late_n = late_logged = 0;
+                w_idr_n = w_idr_max = w_idr_qp = w_p_n = w_p_qp = 0;
+                w_idr_min = ~0u;
                 w_n = 0;
                 w_read = w_flush = w_vic = w_enc = 0;
                 w_t0 = wn;
@@ -5059,10 +5708,15 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
                 ++clock_fixes;
                 static_cast<void>(s.EnsureClock("nvstream", std::addressof(hz)));
             }
+            else
+            {
+                hz = NvencClockWatch(hz, "nvstream");
+            }
             const u64 now = armTicksToNs(armGetSystemTick());
             const u32 qn = g_queue_count.load(std::memory_order_relaxed);
-            /* the game's own present rate over this window: a frozen game once streamed at
-             * 36 fps and only the end-of-run line said so */
+            /* the game's own present rate over this window - Run I
+             * streamed a frozen game at 36 fps and only the end-of-run
+             * line said so */
             const u64 gw_x10 =
                 now > t_window ? static_cast<u64>(qn - q_window) * UINT64_C(10000000000) / (now - t_window) : 0;
             q_window = qn;
@@ -5117,10 +5771,8 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     const u32 nd = done ? done : 1;
     const u64 fps_x10 = wall ? static_cast<u64>(sent) * UINT64_C(10000000000) / wall : 0;
     const u64 game_x10 = wall ? static_cast<u64>(presented) * UINT64_C(10000000000) / wall : 0;
-
     LogLine("   nvstream: stopped: %s", why);
     SupportPools("stream stopped");
-
     LogLine(
         "   nvstream: %u frames sent in %llu ms -> %llu.%llu fps (game presented %llu.%llu fps, %u presents skipped), %u encodes with errors",
         sent, static_cast<unsigned long long>(wall / 1000000), static_cast<unsigned long long>(fps_x10 / 10),
@@ -5137,13 +5789,13 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
         static_cast<unsigned long long>(wall ? s_bytes * 8 * 1000 / wall : 0), n_i,
         static_cast<unsigned long long>(n_i ? s_bytes_i / n_i : 0), n_p,
         static_cast<unsigned long long>(n_p ? s_bytes_p / n_p : 0), clock_fixes);
-    LogLine("   nvstream: console latency, source acquisition begin -> adapter sent: avg %llu us, max %llu us",
+    LogDev("   nvstream: console latency, source acquisition begin -> adapter sent: avg %llu us, max %llu us",
             static_cast<unsigned long long>(s_age / nd / 1000), static_cast<unsigned long long>(m_age / 1000));
-    LogLine(
+    LogDev(
         "   nvstream: present fences: %u waited, avg %llu us, max %llu us, %u timed out (250 ms), %u presents without a readable fence; %u read(s) redone (the slot may have been reused while it was read)",
         s.fence_waits, static_cast<unsigned long long>(s.fence_waits ? s.fence_wait_sum / s.fence_waits / 1000 : 0),
         static_cast<unsigned long long>(s.fence_wait_max / 1000), s.fence_timeouts, s.fence_unknown, s.reread);
-    LogLine(
+    LogDev(
         "   nvstream: presents taken: %u already drawn, %u waited for (the oldest not yet drawn), %u by the old latest-present rule",
         s.pick_ready, s.pick_waited, s.pick_legacy);
     LogLine(
@@ -5167,39 +5819,11 @@ StreamEnd TryNvencStream(::ams::svc::Handle dbg, u64 slot_base, u32 vfd, u32 nvm
     {
         LogLine("   nvstream: %u keyframe(s) the viewer asked for (a new decoder, a recording)", key_requests);
     }
-    LogLine("capture pacing: %u waits, total %llu ms, max %llu ms; encoded reference frames preserved",
-            tcp_pace_waits, static_cast<unsigned long long>(tcp_pace_ns / 1000000),
-            static_cast<unsigned long long>(tcp_pace_max_ns / 1000000));
-
-    /* the drift test's reference - the VIC's picture of the last
-     * frame that went out, and which frame that was. Only when that
-     * frame is also the last one the VIC converted. */
+    LogLine("capture pacing: %u waits, total %llu ms, max %llu ms; encoded reference frames preserved", tcp_pace_waits,
+            static_cast<unsigned long long>(tcp_pace_ns / 1000000), static_cast<unsigned long long>(tcp_pace_max_ns / 1000000));
     VicStage(stalled ? "ns:STALLED_left_open" : (sent == nframes ? "ns:DONE" : "ns:stopped"));
     return end;
 }
-
-/* ---- : the grc observer ---------------------------------------
- *
- * - cost three forced power-offs. Every one came from the same
- * mechanism: we opened a channel to an engine, submitted work that
- * never completed, and the teardown took the compositor with it.
- * host1x is shared and nvnflinger is on the other side of it.
- *
- * So this observes and submits nothing at all. No channel, no cmdbuf,
- * no engine contact of any kind. It attaches to grc - the system's own
- * recorder, the one client known to drive NVENC successfully on this
- * firmware - resumes it immediately, reads its memory, and detaches.
- *
- * That is exactly the mechanism already used on the game's framebuffer
- * at 60 fps without incident, pointed at a different process. The one
- * thing at risk is grc itself, not the display.
- *
- * What we are looking for is grc's nvenc_h264_drv_pic_setup_s. Its
- * first word is a magic constant, which makes it findable by scanning,
- * and it is the single most valuable artifact available: the exact
- * configuration a working client hands this engine. Also searched for
- * is a host1x SETCL to class 0x21, which would give the real method
- * sequence - including any method we never emit. */
 
 void VicWorkerThread(void *)
 {
@@ -5259,3 +5883,21 @@ void RequestVicBlit(s32 slot)
 }
 
 } // namespace ams::mitm::applet
+
+/* How long a running stream has been in its current step (0 when not streaming), for the USB watchdog */
+extern "C" uint32_t NxrpStreamStepAgeMs(const char **name)
+{
+    using namespace ams::mitm::applet;
+    const u64 tick = g_ns_step_tick.load(std::memory_order_relaxed);
+    if (!g_streaming_now.load(std::memory_order_relaxed) || tick == 0)
+    {
+        return 0;
+    }
+    const u32 step = g_ns_step.load(std::memory_order_relaxed);
+    if (name != nullptr)
+    {
+        *name = step < sizeof(NsStepName) / sizeof(NsStepName[0]) ? NsStepName[step] : "?";
+    }
+    return static_cast<uint32_t>(armTicksToNs(armGetSystemTick() - tick) / 1000000);
+}
+

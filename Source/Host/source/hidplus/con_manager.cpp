@@ -324,13 +324,16 @@ static u64 g_remoteKeysSince = 0, g_liteKeysSince = 0;
 // attached on its own: every pad is detached when the applet opens and a viewer's pad attaches only when that viewer
 // presses a button (a button already held when the applet opened must be released first), taking the lowest free player
 // place in press order. The Lite's own-control mirror pad stays off meanwhile (the applet reads the real Lite). When
-// the applet closes, viewers that never pressed are attached in slot order.
+// the applet closes, a pad that never pressed stays off until its owner presses a button, like a controller the console
+// dropped (automatic order; fixed order still attaches them in slot order). Re-attaching idle pads made single-player
+// games reopen the applet again and again.
 #define CONTROLLER_APPLET_TID 0x0100000000001003ull
 #define ORDER_POLL_NS 250000000ull
 #define PAD_PRESS_MASK 0xFFFFull                   // A..D-pad; HOME is stripped and sticks can drift
 static bool g_orderMode = false;
 static bool g_liteArmed = false;        // order mode: the Lite's buttons were seen released since the applet opened
 static bool g_orderArmed[REMOTE_SLOTS]; // order mode: slot's buttons were seen released since the applet opened
+static bool g_waitPress[REMOTE_SLOTS];  // after the applet: no player place until this pad presses a button
 static bool g_pmReady = false;
 static bool g_pmTried = false;
 static u64 g_orderPollTick = 0;
@@ -444,10 +447,22 @@ static bool AnyRemoteOn()
     return false;
 }
 
+// While the console runs in docked mode with its own controls still in hand (the Lite with its logical dock, or
+// a regular console in USB docked mode with the Joy-Cons attached), many games stop accepting handheld controls (Mario
+// Kart 8 Deluxe). The Lite's controls are then mirrored onto a virtual pad like with a remote viewer, even when nobody is
+// connected. Automatic order only. Guarded by pkgMutex.
+static bool g_dockMirror = false;
+
+// Virtual pads are wanted: a remote source has one, or the docked-mode mirror is on.
+static bool PadsOn()
+{
+    return AnyRemoteOn() || g_dockMirror;
+}
+
 // Player place of the Lite's mirrored pad, 0 = it has none (mirror off, no remote, or not joined yet).
 static int LitePlace()
 {
-    if (!AnyRemoteOn() || !g_mirrorReady)
+    if (!PadsOn() || !g_mirrorReady)
         return 0;
     // while the Controller applet is open the Lite is a participant like a viewer: its mirror pad is off
     // until its own buttons are pressed (see MirrorThread), then g_litePos holds the place it took. (Fixed order keeps
@@ -491,6 +506,7 @@ static void SetOrderModeLocked(bool on)
         for (int slot = 0; slot < REMOTE_SLOTS; slot++)
         {
             g_remotePos[slot] = 0;
+            g_waitPress[slot] = false;
             g_orderArmed[slot] =
                 (g_remotes[slot].keys & PAD_PRESS_MASK) == 0; // armed unless a button is held right now
         }
@@ -505,8 +521,14 @@ static void SetOrderModeLocked(bool on)
     {
         for (int slot = 0; slot < REMOTE_SLOTS; slot++)
             if (g_remotes[slot].type != 0 && g_remotePos[slot] == 0)
-                g_remotePos[slot] = (!g_auto && slot == 0) ? g_remoteSlot : LowestFreePlace(slot);
-        printToFile("LocalMirror: Controller applet closed - pads that did not press are attached in slot order");
+            {
+                if (g_auto)
+                    g_waitPress[slot] = true;
+                else
+                    g_remotePos[slot] = slot == 0 ? g_remoteSlot : LowestFreePlace(slot);
+            }
+        printToFile(g_auto ? "LocalMirror: Controller applet closed - pads that did not press stay off until they press a button"
+                           : "LocalMirror: Controller applet closed - pads that did not press are attached in slot order");
     }
     ApplyPlanLocked();
 }
@@ -518,7 +540,7 @@ static void ApplyPlanLocked()
     memset(&m, 0, sizeof(m));
     m.magic = INPUT_MSG_MAGIC;
 
-    const bool remoteOn = AnyRemoteOn();
+    const bool remoteOn = PadsOn();
     const int litePlace = LitePlace();
     const bool liteOn = litePlace > 0;
     int count;
@@ -653,6 +675,9 @@ static void MirrorThread(void *)
     bool loggedFirstRead = false;
     bool wasRemoteOn = false;
     u64 lastRemoteRefreshTick = 0;
+    Service omm = {};
+    bool ommOpen = false;
+    u64 dockCheckTick = 0;
     mutexLock(&pkgMutex);
     g_mirrorReady = true;
     mutexUnlock(&pkgMutex);
@@ -670,7 +695,35 @@ static void MirrorThread(void *)
             SetOrderModeLocked(appletOpen);
             mutexUnlock(&pkgMutex);
         }
-        const bool remoteOn = AnyRemoteOn();
+        if (g_auto && (dockCheckTick == 0 || armTicksToNs(pollNow - dockCheckTick) >= 1000000000ull))
+        {
+            dockCheckTick = pollNow;
+            // omm IOperationModeManager 0 GetOperationMode: 0 handheld, 1 console (docked)
+            u8 mode = 0;
+            if (!ommOpen)
+                ommOpen = R_SUCCEEDED(smGetService(&omm, "omm"));
+            if (ommOpen && R_FAILED(serviceDispatchOut(&omm, 0, mode)))
+                mode = 0;
+            HidNpadHandheldState hs = {};
+            const bool handheld = hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &hs, 1) > 0 &&
+                                  (hs.attributes & HidNpadAttribute_IsConnected);
+            const bool want = mode == 1 && handheld;
+            mutexLock(&pkgMutex);
+            if (want != g_dockMirror)
+            {
+                g_dockMirror = want;
+                if (!want && !AnyRemoteOn())
+                {
+                    g_litePos = 0;
+                    g_liteNoPlace = false;
+                }
+                ApplyPlanLocked();
+                printToFile(want ? "LocalMirror: docked mode with the console's own controls - mirroring them"
+                                 : "LocalMirror: docked-mode mirror off");
+            }
+            mutexUnlock(&pkgMutex);
+        }
+        const bool remoteOn = PadsOn();
         if (!g_auto && !remoteOn)
         {
             svcSleepThread(100000000ull); // fixed order, nobody controlling remotely: nothing to do
@@ -718,7 +771,7 @@ static void MirrorThread(void *)
         }
 
         mutexLock(&pkgMutex);
-        if (AnyRemoteOn())
+        if (PadsOn())
         {
             if (!wasRemoteOn)
             {
@@ -839,8 +892,9 @@ extern "C" void ApplyRelayHidPlusStateSlot(int slot, struct input_message messag
     if (message.magic == INPUT_MSG_MAGIC && message.con_count >= 1)
     {
         const bool wasOnSlot = g_remotes[slot].type != 0;
-        const bool anyBefore = AnyRemoteOn();
-        char msg[96];
+        // the docked-mode mirror's Lite pad counts as already there: a joining viewer takes the next free place
+        const bool anyBefore = AnyRemoteOn() || (g_dockMirror && g_litePos > 0);
+        char msg[128];
         if (message.con_type >= 1 && message.con_type <= 3)
         {
             g_remotes[slot].type = message.con_type;
@@ -853,6 +907,7 @@ extern "C" void ApplyRelayHidPlusStateSlot(int slot, struct input_message messag
             g_remotes[slot].ry = message.joy_r_y;
             if (!wasOnSlot)
             {
+                g_waitPress[slot] = false;
                 EnsureOrderWatch();
                 SetOrderModeLocked(ControllerAppletOpen());
                 if (g_orderMode)
@@ -884,19 +939,21 @@ extern "C" void ApplyRelayHidPlusStateSlot(int slot, struct input_message messag
                     printToFile(msg);
                 }
             }
-            if (g_orderMode && g_remotePos[slot] == 0)
+            if ((g_orderMode || g_waitPress[slot]) && g_remotePos[slot] == 0)
             {
-                // order mode: a viewer registers by pressing a button, after having released whatever it held at applet
-                // start
+                // order mode, or after the applet: a viewer registers by pressing a button, after having released
+                // whatever it held when the applet opened
                 const bool pressed = (message.keys & PAD_PRESS_MASK) != 0;
                 if (!pressed)
                     g_orderArmed[slot] = true;
                 else if (g_orderArmed[slot])
                 {
                     g_remotePos[slot] = LowestFreePlace(slot);
-                    snprintf(msg, sizeof(msg),
-                             "LocalMirror: order mode: remote slot %d pressed a button, takes player place P%d%s", slot,
-                             g_remotePos[slot], g_remotePos[slot] == 0 ? " (none free - no pad)" : "");
+                    if (g_remotePos[slot] != 0)
+                        g_waitPress[slot] = false;
+                    snprintf(msg, sizeof(msg), "LocalMirror: %s: remote slot %d pressed a button, takes player place P%d%s",
+                             g_orderMode ? "order mode" : "after the applet", slot, g_remotePos[slot],
+                             g_remotePos[slot] == 0 ? " (none free - no pad)" : "");
                     printToFile(msg);
                     if (g_remotePos[slot] == 0)
                         g_orderArmed[slot] = false; // log once per press when all four places are taken
@@ -908,7 +965,8 @@ extern "C" void ApplyRelayHidPlusStateSlot(int slot, struct input_message messag
             g_remotes[slot].type = 0;
             g_homeReq[slot] = false;
             g_remotePos[slot] = 0;
-            if (!AnyRemoteOn())
+            g_waitPress[slot] = false;
+            if (!PadsOn())
             {
                 g_litePos = 0;
                 g_liteNoPlace = false;

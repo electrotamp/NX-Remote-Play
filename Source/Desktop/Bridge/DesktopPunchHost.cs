@@ -67,7 +67,7 @@ internal sealed class DesktopPunchHost : IAsyncDisposable
         {
             using (var signal = await Open(server, route.PunchPort, port, deadline.Token))
             {
-                await PunchSource.WriteLine(signal.GetStream(), $"BRIDGEHOST {route.Id} {route.PunchTicket}", deadline.Token);
+                await PunchSource.WriteLine(signal.GetStream(), $"BRIDGEHOST {route.Id} {route.PunchTicket}{Core.UpdateCheck.RendezvousTag}", deadline.Token);
                 string registered = await PunchSource.ReadLine(signal.GetStream(), deadline.Token);
                 if (!registered.StartsWith("OK ") || !IPEndPoint.TryParse(registered[3..], out var observed)) throw new IOException("P2P host registration rejected.");
                 mapping = await PunchRouterMapping.Open(((IPEndPoint)signal.Client.LocalEndPoint!).Address, observed.Port, deadline.Token);

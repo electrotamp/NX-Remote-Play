@@ -15,6 +15,7 @@ extern "C"
     void NxrpVideo_Start(void);
     void NxrpVideo_RequestKeyframe(void);
     uint32_t NxrpVideo_SourceEpoch(void);
+    uint32_t NxrpStreamStepAgeMs(const char **name);
 #ifdef __cplusplus
 }
 #endif

@@ -24,6 +24,7 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
     readonly CancellationTokenSource cancel;
     readonly Task sending;
     RTCDataChannel? home;
+    readonly ViewerLease? lease;
     RTCDataChannel? input;
     readonly BridgeInputArbiter? controls;
     readonly string participant;
@@ -67,11 +68,14 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
     // The connection failed or closed; the host frees this viewer's place.
     internal bool Ended => cancel.IsCancellationRequested;
     internal bool HasControl => grant != 0 && !cancel.IsCancellationRequested && controls?.GrantedTo(participant) == true;
+    // This viewer's own rate and stream; null without per-viewer video.
+    internal ViewerLink? Link;
 
-    internal BrowserRtcPeer(RTCConfiguration configuration, CancellationToken lifetime, BridgeInputArbiter? controls = null, string participant = "", int bindPort = 0)
+    internal BrowserRtcPeer(RTCConfiguration configuration, CancellationToken lifetime, BridgeInputArbiter? controls = null, string participant = "", int bindPort = 0,
+        ViewerLease? lease = null)
     {
         if (bindPort < 0 || bindPort > 65535 || bindPort % 2 != 0) throw new ArgumentException("WebRTC UDP port must be even, or zero for automatic selection.");
-        this.controls = controls; this.participant = participant;
+        this.controls = controls; this.participant = participant; this.lease = lease;
         cancel = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         Connection = new RTCPeerConnection(configuration, bindPort: bindPort);
         Connection.addTrack(new MediaStreamTrack(new VideoFormat(VideoCodecsEnum.H264, 96, 90000,
@@ -84,9 +88,22 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
             if (channel.label == "home")
             {
                 home = channel;
+                // Names and device keys: this host offers "k1,<challenge hex>"; a page that understands it answers with "n1,<name>" and
+                // "k1,<public key hex>,<signature hex>" (Sources/DeviceKey.cs). An older page ignores the offer, an older host never sends it.
+                if (lease is not null)
+                {
+                    string offer = "k1," + Convert.ToHexString(lease.KeyChallenge).ToLowerInvariant();
+                    if (channel.readyState == RTCDataChannelState.open) channel.send(offer);
+                    else channel.onopen += () => channel.send(offer);
+                }
                 // The page reports its own receive-side numbers here once a second ("w1,<numbers>"); an older page sends nothing.
                 channel.onmessage += (dc, protocol, bytes) =>
                 {
+                    if (lease is not null && bytes is { Length: > 3 } && bytes[1] == (byte)'1' && bytes[2] == (byte)',' && (bytes[0] == (byte)'n' || bytes[0] == (byte)'k'))
+                    {
+                        Identify(lease, bytes);
+                        return;
+                    }
                     long now = Environment.TickCount64;
                     if (bytes is null || bytes.Length > WebFlowLog.MaxBrowserMessage || now - Interlocked.Read(ref lastBrowserStats) < 400 || cancel.IsCancellationRequested) return;
                     Interlocked.Exchange(ref lastBrowserStats, now);
@@ -103,10 +120,50 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
                 };
             }
         };
-        Connection.onconnectionstatechange += state => { if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed) cancel.Cancel(); };
+        Connection.onconnectionstatechange += state =>
+        {
+            if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed) cancel.Cancel();
+            // the media path's far end decides whether this viewer uses the upload
+            if (state == RTCPeerConnectionState.connected && Link is { } link && Connection.VideoStream?.DestinationEndPoint is System.Net.IPEndPoint far)
+                link.Lan = UdpmViewerPlace.IsPrivate(far.Address);
+        };
+        // Loss the browser reports for the video (RTCP receiver reports), for this viewer's own rate.
+        Connection.OnReceiveReport += (from, media, report) =>
+        {
+            if (media != SDPMediaTypesEnum.video || Link is not { } link || report.ReceiverReport?.ReceptionReports is not { Count: > 0 } blocks) return;
+            foreach (var block in blocks) link.OnLoss(block.FractionLost / 256.0);
+        };
         sending = Task.Run(Send);
         inputReading = Task.Run(ReadInput);
         reporting = Task.Run(Report);
+    }
+    // "n1,<name>" or "k1,<public key hex>,<signature hex>" from the page.
+    static void Identify(ViewerLease lease, byte[] bytes)
+    {
+        if (bytes[0] == (byte)'n')
+        {
+            if (bytes.Length - 3 <= ViewerName.MaxBytes * 2) lease.Name = ViewerName.Clean(System.Text.Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3));
+            return;
+        }
+        if (KeyPacket(System.Text.Encoding.ASCII.GetString(bytes, 3, Math.Min(bytes.Length - 3, 400))) is { } packet &&
+            DeviceKey.Verify(packet, lease.KeyChallenge) is { } id) lease.ProveKey(id);
+    }
+    // "<public key hex>,<signature hex>" as the wire packet, or null when malformed.
+    internal static byte[]? KeyPacket(string text)
+    {
+        var parts = text.Split(',');
+        if (parts.Length != 2 || parts[0].Length != 130 || parts[1].Length != 128) return null;
+        try { return [DeviceKey.PacketType, .. Convert.FromHexString(parts[0]), .. Convert.FromHexString(parts[1])]; }
+        catch (FormatException) { return null; }
+    }
+    // The host's switches for this viewer applied to a page snapshot (buttons/sticks 20..35, HOME 36, touch 37..41).
+    internal static byte[] Limit(ViewerLease? lease, byte[] snapshot)
+    {
+        if (lease is null || !lease.BlocksControls && !lease.BlocksHome) return snapshot;
+        var limited = (byte[])snapshot.Clone();
+        if (lease.BlocksControls) { limited.AsSpan(20, 16).Clear(); limited.AsSpan(37, 5).Clear(); }
+        if (lease.BlocksHome) limited[36] = 0;
+        return limited;
     }
     async Task Report()
     {
@@ -164,7 +221,7 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
             while (!cancel.IsCancellationRequested)
             {
                 while (inputPackets.Reader.TryRead(out var packet))
-                    if (controls is not null && await controls.RemoteSnapshot(participant, packet))
+                    if (controls is not null && await controls.RemoteSnapshot(participant, Limit(lease, packet)))
                     {
                         acknowledgedGrant = BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(8));
                         if (acknowledgedGrant == grant) { unansweredGrants = 0; Volatile.Write(ref regrantNotBefore, 0); }
@@ -191,6 +248,15 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
     internal void Publish(ReceivedPacket packet)
     {
         if (cancel.IsCancellationRequested || Connection.connectionState != RTCPeerConnectionState.connected || packet.Buffer is null) return;
+        // On a lower-rate copy this viewer does not get the console's video (audio and HOME pictures still go)
+        if (Link is { } link && packet.Header.IsVideo && !packet.Header.IsScreenshot && !link.Accept(0, ViewerTranscoder.IsKeyframe(packet.Buffer.Span))) return;
+        if (!media.TryPublish(packet)) cancel.Cancel();
+    }
+    // A lower-rate copy's packet: published when this viewer is on that copy (or moves to it at this keyframe).
+    internal void PublishCopy(uint source, ReceivedPacket packet, bool keyframe)
+    {
+        if (cancel.IsCancellationRequested || Connection.connectionState != RTCPeerConnectionState.connected || packet.Buffer is null) return;
+        if (Link is not { } link || !link.Accept(source, keyframe)) return;
         if (!media.TryPublish(packet)) cancel.Cancel();
     }
     async Task Send()
@@ -209,7 +275,12 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
                     length = packet.Buffer?.Span.Length ?? 0;
                     if (packet.Header.IsScreenshot) { homeFrame = true; SendHome(packet.Buffer.Span); }
                     else if (packet.Header.IsAudio) { audio = true; SendAudio(packet.Buffer.Span, packet.Header.Timestamp); }
-                    else SendVideo(packet.Buffer.Span, packet.Header.Timestamp);
+                    else
+                    {
+                        Link?.OnQueueAge(Stopwatch.GetElapsedTime(entry.PublishedAt, started).TotalMilliseconds);
+                        SendVideo(packet.Buffer.Span, packet.Header.Timestamp);
+                        Link?.OnSent(length);
+                    }
                     NoteSent(entry.PublishedAt, started, audio, homeFrame, length);
                 }
                 finally { packet.Buffer?.Free(); }
@@ -330,7 +401,7 @@ internal sealed class BrowserRtcPeer : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
-        cancel.Cancel(); Connection.Close("bridge viewer left");
+        cancel.Cancel(); Connection.Close("bridge viewer left"); Link?.Dispose();
         try { await Task.WhenAll(sending, inputReading, reporting); } finally { media.Dispose(); (opus as IDisposable)?.Dispose(); Connection.Dispose(); cancel.Dispose(); }
     }
 }

@@ -43,8 +43,24 @@ internal sealed class DirectOwnerWire(HostOwnership ownership, Func<DateTimeOffs
             return ownership.Current<HostRoute?>(id,value.Generation,HostKind.Direct,route=>route,()=>null);
         }
     }
-    internal byte[]? Handle(byte[] bytes,IPEndPoint peer)
+    // The server's accepted-versions policy; the console's check-in is refused like a text command from that version.
+    internal VersionGate Versions { get; set; } = VersionGate.AcceptAll;
+    static readonly byte[] Rejection = Encoding.ASCII.GetBytes(VersionGate.Rejection);
+
+    // Consoles from 1.0.0-beta.2 on send " V=<version>" after the 64-byte claim or 128-byte proof (COMPATIBILITY.md K3);
+    // beta.1 consoles send none.
+    internal static (byte[] Message, string? Version) SplitTag(byte[] bytes)
     {
+        int size = bytes.Length > 5 && bytes[5] == 3 ? 128 : 64;
+        if (bytes.Length <= size || bytes.Length > size + 64) return (bytes, null);
+        var (rest, version) = VersionGate.Split(Encoding.ASCII.GetString(bytes, size, bytes.Length - size));
+        return rest.Length == 0 && version is not null ? (bytes[..size], version) : (bytes, null);
+    }
+
+    internal byte[]? Handle(byte[] tagged,IPEndPoint peer)
+    {
+        var (bytes, version) = SplitTag(tagged);
+        if(!Versions.Accepts(version)) return limiter.Allow(peer.Address) ? Rejection : null;
         if(bytes.Length is not (64 or 128)||BinaryPrimitives.ReadUInt32LittleEndian(bytes)!=Magic||
             bytes[4]!=1||bytes[5] is not (1 or 3)||bytes[6]>2||bytes[7]!=0||
             bytes[13]!=0||bytes[14]!=0||bytes[15]!=0||!limiter.Allow(peer.Address)) return null;

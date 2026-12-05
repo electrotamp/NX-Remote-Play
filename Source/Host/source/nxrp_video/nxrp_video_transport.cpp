@@ -47,8 +47,9 @@ bool UsbSendBuffer(const void *data, size_t size, size_t *sent)
     WireHeader h;
     std::memcpy(&h, data, sizeof(h));
     // This boundary accepts H.264 only. Audio remains TCP transport's own GRC path.
-    if (h.magic != 0x52544653 || h.version != 2 || !(h.flags & 2) || !h.length || h.length > 0x54000 ||
-        h.width != 1280 || h.height != 720)
+    // 1920x1080 is a full-size game picture on a USB-only stream (applet_mitm_nv.cpp TryNvencStream).
+    const bool size_ok = (h.width == 1280 && h.height == 720) || (h.width == 1920 && h.height == 1080);
+    if (h.magic != 0x52544653 || h.version != 2 || !(h.flags & 2) || !h.length || h.length > 0x54000 || !size_ok)
         return false;
     g_expected = h.length;
     const u64 now_us = armTicksToNs(armGetSystemTick()) / 1000;
@@ -67,7 +68,7 @@ bool UsbPostAsync(const void *data, size_t size, u32 *urb)
     if (!CaptureVideoSubmit(data, size, g_timestamp))
         return false;
     g_completed = size;
-    if (++g_submitted <= 4 || g_submitted % 300 == 0)
+    if (++g_submitted <= 4)
         LogLine("NX-Remote-Play video AU #%u: %zu bytes copied into transport queue, IDR=%d", g_submitted, size,
                 CaptureVideoHasIdr(static_cast<const u8 *>(data), size));
     return true;

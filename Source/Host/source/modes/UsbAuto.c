@@ -7,17 +7,22 @@
 #include "PunchWake.h"
 #include "ClientInput.h"
 #include "UsbControl.h"
+
+// The desktop's USB video bitrate (kbps, 0 = Auto), defined in nxrp_video/applet_mitm_nv.cpp
+void NxrpSetUsbVideoKbps(u32 kbps);
 #include "BridgeOwner.h"
 #include "BridgeDelegation.h"
 #include "proto.h"
 #include "../USB/Serial.h"
 #include "../capture.h"
+#include "../nxrp_video.h"
 
 static atomic_bool g_active = false;
 static atomic_bool g_stop = false;
 static Thread g_thread;
 static u8 alignas(0x1000) g_stack[0x4000 + LOGGING_STACK_BOOST];
 static atomic_bool g_controls = false, g_readingControls = false;
+static atomic_bool g_usbRestarting = false; // USB is being stopped and started again: the watchdog must not ask for its state
 static Thread g_inputThread;
 static u8 alignas(0x1000) g_inputStack[0x4000 + LOGGING_STACK_BOOST];
 static u64 g_controlSession;
@@ -117,6 +122,97 @@ static void UsbStage(int stage)
     atomic_store(&g_stageTick, now);
 }
 
+// A console streaming to the desktop over USB with the docked picture asked for (handshake VideoFlags bit 3)
+// gets omm IOperationModeManager 10 SetOperationModePolicy (u8: 0 auto, 1 handheld, 2 console). Regular and OLED
+// consoles then run in standard docked mode. Stock Lite omm refuses console (its platform config pins handheld); the
+// nxrp_logical_dock omm patch lets it accept and keeps the screen on (logical dock). Back to auto 3 s after the session
+// ends, so a USB reset caused by the mode change cannot flip it back and forth.
+// omm is only asked from its own thread: right after boot it can take a minute or more to answer (an earlier host stalled the
+// USB handshake that way), and while it is not ready it answers 0x258b1, which is asked again once a second.
+#define OMM_RESULT_NOT_READY 0x258b1
+static atomic_int g_dockedWant = -1;  // set by the USB side: -1 nothing to do, 0 auto, 2 console
+static atomic_bool g_dockedPolicy;    // the console policy is ours (set by us, not yet put back)
+static _Atomic u64 g_dockedRevertAt;  // when to go back to auto after a session ended, 0 for never
+static Thread g_ommThread;
+static u8 alignas(0x1000) g_ommStack[0x2000 + LOGGING_STACK_BOOST];
+
+static Result SetOmmPolicy(u8 policy, const char *why, bool quiet)
+{
+    Service omm;
+    Result rc = smGetService(&omm, "omm");
+    if (R_SUCCEEDED(rc))
+    {
+        rc = serviceDispatchIn(&omm, 10, policy);
+        serviceClose(&omm);
+    }
+    if (!quiet || rc != OMM_RESULT_NOT_READY)
+        UsbSay("operation mode policy %s (%s): rc=0x%x", policy == 2 ? "console (docked)" : "auto", why, (unsigned)rc);
+    return rc;
+}
+
+static void OmmPolicyThread(void *arg)
+{
+    (void)arg;
+    bool waitingLogged = false;
+    for (;;)
+    {
+        const u64 revertAt = atomic_load(&g_dockedRevertAt);
+        if (revertAt && svcGetSystemTick() >= revertAt)
+        {
+            atomic_store(&g_dockedRevertAt, 0);
+            int none = -1;
+            atomic_compare_exchange_strong(&g_dockedWant, &none, 0);
+        }
+        int want = atomic_load(&g_dockedWant);
+        // the session ended before omm took the docked request: nothing to set
+        if (want == 2 && !atomic_load(&g_active) && atomic_compare_exchange_strong(&g_dockedWant, &want, -1))
+            want = -1;
+        if (want >= 0)
+        {
+            if ((want == 2) == atomic_load(&g_dockedPolicy))
+                atomic_compare_exchange_strong(&g_dockedWant, &want, -1); // already so
+            else
+            {
+                Result rc = SetOmmPolicy((u8)want, want == 2 ? "the USB desktop asked for the docked picture" : "back to auto",
+                                         waitingLogged);
+                if (R_SUCCEEDED(rc))
+                {
+                    atomic_store(&g_dockedPolicy, want == 2);
+                    atomic_compare_exchange_strong(&g_dockedWant, &want, -1);
+                    waitingLogged = false;
+                    // the session ended while omm was answering: back to auto after the usual delay
+                    if (want == 2 && !atomic_load(&g_active))
+                        atomic_store(&g_dockedRevertAt, svcGetSystemTick() + armNsToTicks(3000000000ULL));
+                }
+                else if (rc == OMM_RESULT_NOT_READY && want == 2)
+                {
+                    waitingLogged = true;
+                    svcSleepThread(1000000000ULL);
+                    continue;
+                }
+                else
+                {
+                    atomic_compare_exchange_strong(&g_dockedWant, &want, -1); // refused (Lite) or failed: final
+                    waitingLogged = false;
+                }
+            }
+        }
+        svcSleepThread(100000000ULL);
+    }
+}
+
+static void DockedPolicyForSession(bool wanted)
+{
+    atomic_store(&g_dockedRevertAt, 0);
+    atomic_store(&g_dockedWant, wanted ? 2 : 0);
+}
+
+static void DockedPolicySessionEnded(void)
+{
+    if (atomic_load(&g_dockedPolicy))
+        atomic_store(&g_dockedRevertAt, svcGetSystemTick() + armNsToTicks(3000000000ULL));
+}
+
 // 1 = screen on, 0 = off, -1 = unknown. The lbl session is opened and closed per query, like UtilSetConsoleScreenMode.
 static int UsbScreenState(void)
 {
@@ -141,15 +237,17 @@ static void UsbWatchdog(void)
     lastPoll = now;
 
     UsbState state;
-    if (R_SUCCEEDED(usbDsGetState(&state)) && (int)state != lastState)
+    if (!atomic_load(&g_usbRestarting) && R_SUCCEEDED(usbDsGetState(&state)) && (int)state != lastState)
     {
         UsbSay("bus state %s -> %s", lastState < 0 ? "start" : UsbStateName(lastState), UsbStateName((int)state));
         lastState = (int)state;
     }
 
+    static const int marks[] = {3, 10, 30, 60, 120, 300};
     const int stage = atomic_load(&g_stage);
     const u64 tick = atomic_load(&g_stageTick);
-    if (stage != UsbStage_Hello && tick)
+    // the media thread may set a newer tick after 'now' was read; that is not a stuck stage
+    if (stage != UsbStage_Hello && tick && tick <= now)
     {
         if (tick != reportedTick)
         {
@@ -157,7 +255,6 @@ static void UsbWatchdog(void)
             reportedMark = 0;
         }
         const u64 secs = armTicksToNs(now - tick) / 1000000000ULL;
-        static const int marks[] = {3, 10, 30, 60, 120, 300};
         for (unsigned i = 0; i < sizeof(marks) / sizeof(marks[0]); i++)
             if ((int)secs >= marks[i] && reportedMark < marks[i])
             {
@@ -167,6 +264,20 @@ static void UsbWatchdog(void)
                 break;
             }
     }
+
+    // The video stream loop stuck in one step (the USB thread keeps going, so it reports nothing)
+    static int streamMark;
+    const char *step = "idle";
+    const unsigned stepSecs = NxrpStreamStepAgeMs(&step) / 1000;
+    if (stepSecs < 3)
+        streamMark = 0;
+    for (unsigned i = 0; i < sizeof(marks) / sizeof(marks[0]); i++)
+        if ((int)stepSecs >= marks[i] && streamMark < marks[i])
+        {
+            streamMark = marks[i];
+            UsbSay("video stream has been '%s' for %u s (screen %d)", step, stepSecs, UsbScreenState());
+            break;
+        }
 
     if (atomic_load(&g_active))
     {
@@ -185,10 +296,10 @@ static void UsbWatchdog(void)
         {
             lastBeat = now;
             const u64 last = atomic_load(&g_sessLastSend);
-            UsbSay("session %u s: video %u audio %u, last media sent %u ms ago, stage '%s'",
+            UsbSay("session %u s: video %u audio %u, last media sent %u ms ago, stage '%s', stream step '%s' %u s",
                    (unsigned)(armTicksToNs(now - atomic_load(&g_sessStart)) / 1000000000ULL), atomic_load(&g_sessVideo),
                    atomic_load(&g_sessAudio), (unsigned)(last ? armTicksToNs(now - last) / 1000000ULL : 0),
-                   g_stageName[stage]);
+                   g_stageName[stage], step, stepSecs);
         }
     }
     else
@@ -275,6 +386,13 @@ static void UsbInputThread(void *arg)
                             mutexUnlock(&g_ownerReplyMutex);
                             memset(&assembly, 0, sizeof(assembly));
                         }
+                    }
+                    else if (frame.operation == 10)
+                    {
+                        u32 kbps;
+                        memcpy(&kbps, frame.payload, sizeof(kbps));
+                        NxrpSetUsbVideoKbps(kbps);
+                        UsbSay("video bitrate from the desktop: %s %u kbps", kbps ? "fixed" : "Auto (0)", (unsigned)kbps);
                     }
                     else if (frame.operation == 8 || frame.operation == 9)
                     {
@@ -376,7 +494,7 @@ static bool SendCapabilities(bool ownerRequested)
     caps.size = sizeof(caps);
     caps.capabilities = USB_CAP_IDENTITY | USB_CAP_INPUT | USB_CAP_INPUT_TIMEOUT;
     caps.slots = 1; // legacy byte: older desktops require exactly 1
-    caps.capabilities |= USB_CAP_VIEWER_SLOTS;
+    caps.capabilities |= USB_CAP_VIEWER_SLOTS | USB_CAP_VIDEO_BITRATE;
     caps.reserved[0] = USB_VIEWER_SLOTS; // extra per-viewer pads (slots 1..n)
     g_controlSession = svcGetSystemTick();
     if (g_controlSession == 0)
@@ -425,6 +543,36 @@ static void Reject(void)
     UsbStreamingSend(&response, sizeof(response));
 }
 
+// One transfer fault closes ("fences") an endpoint so that its buffer is never reused while the USB controller may still own
+// it; only initialising USB again reopens it. Without this the console refused every USB host until it was restarted
+// (seen in testing: a fault while the cable was replugged, then "sent no request within 1 s" for ever).
+// Called between sessions only: no transfer is in flight and the input thread is not reading. To the computer it looks like
+// the cable being replugged.
+static void UsbRecoverIfFenced(void)
+{
+    static u64 lastAttempt;
+    static bool down;
+    if (!down && !usbSerialFenced())
+        return;
+    const u64 now = svcGetSystemTick();
+    if (lastAttempt && now - lastAttempt < armNsToTicks(10000000000ULL))
+        return;
+    lastAttempt = now;
+    atomic_store(&g_usbRestarting, true);
+    if (!down)
+    {
+        UsbSay("a USB transfer fault closed the connection; starting USB again");
+        UsbStreamingExit();
+        down = true;
+        svcSleepThread(500000000ULL);
+    }
+    const Result rc = UsbStreamingInitialize();
+    down = R_FAILED(rc);
+    atomic_store(&g_usbRestarting, false);
+    UsbSay(down ? "USB could not be started again (rc=0x%x); trying again in 10 s" : "USB started again (rc=0x%x); ready for a host",
+           (unsigned)rc);
+}
+
 static void UsbAutoThread(void *arg)
 {
     (void)arg;
@@ -432,6 +580,7 @@ static void UsbAutoThread(void *arg)
     u64 helloFirstFailure = 0;
     while (true)
     {
+        UsbRecoverIfFenced();
         UsbStage(UsbStage_Hello);
         if (usbSerialWrite(PROTO_HANDSHAKE_HELLO, sizeof(PROTO_HANDSHAKE_HELLO), 1000000000ULL) !=
             sizeof(PROTO_HANDSHAKE_HELLO))
@@ -541,8 +690,10 @@ static void UsbAutoThread(void *arg)
             UsbSay("the handshake was not accepted (code %d)", (int)parsed.Result.Code);
         if (accepted)
         {
+            NxrpSetUsbVideoKbps(0);   // Auto until this desktop sends its own choice (older desktops never do)
             UsbSay("session start: video %d audio %d controls %d (previous mode %u)", parsed.RequestedVideo ? 1 : 0,
                    parsed.RequestedAudio ? 1 : 0, atomic_load(&g_controls) ? 1 : 0, previousMode);
+            DockedPolicyForSession((request.VideoFlags & ProtoMetaVideo_DockedPicture) != 0);
             atomic_store(&g_sessVideo, 0);
             atomic_store(&g_sessAudio, 0);
             atomic_store(&g_sessStart, svcGetSystemTick());
@@ -618,6 +769,7 @@ static void UsbAutoThread(void *arg)
                    (unsigned)(armTicksToNs(svcGetSystemTick() - lastSend) / 1000000ULL));
         }
         UsbStage(UsbStage_Cleanup);
+        DockedPolicySessionEnded();
         atomic_store(&g_controls, false);
         while (atomic_load(&g_readingControls))
             svcSleepThread(1000000ULL);
@@ -649,4 +801,5 @@ void UsbAuto_Start(void)
     }
     LaunchThread(&g_inputThread, UsbInputThread, NULL, g_inputStack, sizeof(g_inputStack), 0x2C);
     LaunchThread(&g_thread, UsbAutoThread, NULL, g_stack, sizeof(g_stack), 0x2C);
+    LaunchThread(&g_ommThread, OmmPolicyThread, NULL, g_ommStack, sizeof(g_ommStack), 0x2C);
 }

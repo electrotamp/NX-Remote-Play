@@ -56,8 +56,10 @@ internal sealed class NativeForwarder : IAsyncDisposable
         { Client = client; Video = video; Audio = audio; Lease = lease; Queue = new(capacity); Cancel = CancellationTokenSource.CreateLinkedTokenSource(cancel); }
         // This viewer's UDP video place (null = TCP video). Released with the peer.
         internal UdpmViewerPlace.Session? Udp;
+        // This viewer's own rate and stream; null without per-viewer video.
+        internal ViewerLink? Link;
         internal void Stop() { Cancel.Cancel(); Client.Dispose(); }
-        public void Dispose() { Stop(); Queue.Dispose(); Udp?.Dispose(); Cancel.Dispose(); }
+        public void Dispose() { Stop(); Queue.Dispose(); Udp?.Dispose(); Link?.Dispose(); Cancel.Dispose(); }
     }
 
     // `controls` is the hosting desktop's pad: it is the shared pad an older console gives its first viewer.
@@ -69,11 +71,12 @@ internal sealed class NativeForwarder : IAsyncDisposable
     const byte FeedbackReportType = 0x7e;
     const int FeedbackReportSize = 32;
     readonly UdpmViewerPlace? udpm;
+    readonly ViewerVideo? video;
 
-    internal NativeForwarder(string id, string password, IPAddress address, int port = 0, int queueCapacity = 96, Func<bool>? authorized = null, BridgeInputArbiter? controls = null, ViewerRegistry? registry = null, UdpmViewerPlace? udpm = null)
+    internal NativeForwarder(string id, string password, IPAddress address, int port = 0, int queueCapacity = 96, Func<bool>? authorized = null, BridgeInputArbiter? controls = null, ViewerRegistry? registry = null, UdpmViewerPlace? udpm = null, ViewerVideo? video = null)
     {
         PunchSource.ValidateCredentials(id, password);
-        this.udpm = udpm;
+        this.udpm = udpm; this.video = video;
         this.password = password; capacity = queueCapacity;
         this.authorized = authorized;
         ownsRegistry = registry is null;
@@ -129,6 +132,7 @@ internal sealed class NativeForwarder : IAsyncDisposable
             return handling;
         }
     }
+    static string? Origin(TcpClient client) => (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString();
     static Task Line(Stream stream, string value, CancellationToken cancel) =>
         stream.WriteAsync(Encoding.ASCII.GetBytes(value + "\n"), cancel).AsTask();
     async Task Handle(TcpClient client, bool punched = false)
@@ -159,7 +163,7 @@ internal sealed class NativeForwarder : IAsyncDisposable
                     valid = CryptographicOperations.FixedTimeEquals(expected, Convert.FromHexString(auth[3]));
                 }
                 if (!valid) { await Line(stream, "NXLAN1 ERR AUTH", setup.Token); return; }
-                lease = registry.TryAcquire() ?? throw new IOException("Remote viewer limit reached.");
+                lease = registry.TryAcquire("", Origin(client)) ?? throw new IOException("Remote viewer limit reached.");
                 await Line(stream, "NXLAN1 OK", setup.Token);
             }
             await stream.WriteAsync(Encoding.ASCII.GetBytes("NxRemotePlay|03\0"), setup.Token);
@@ -170,11 +174,18 @@ internal sealed class NativeForwarder : IAsyncDisposable
             // byte 9 carries the Android feature bits (delivery feedback, UDP video). The desktop implements
             // none of them and does not acknowledge them (response bytes 4..7 stay 0), so the phone falls back to plain
             // TCP media; rejecting a non-zero byte made every current Android build fail its desktop join with code 2.
-            for (int i = 10; i < 16; i++) if (request[i] != 0) handshake = false;
+            // Bytes 10..15 carry the console's connection ticket. The desktop never issues tickets and has already
+            // checked the password (LAN) or the address (punched), so they are ignored: Android keeps the last ticket
+            // it got from the server and sent it on later LAN joins, which this host used to refuse with code 2.
             var response = new byte[72];
             BinaryPrimitives.WriteUInt32LittleEndian(response, handshake ? 6u : 2u);
             if (!handshake) { await stream.WriteAsync(response, setup.Token); return; }
-            lease ??= registry.TryAcquire() ?? throw new IOException("Remote viewer limit reached.");
+            lease ??= registry.TryAcquire("", Origin(client)) ?? throw new IOException("Remote viewer limit reached.");
+            BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(ViewerName.AckOffset), ViewerName.Ack);
+            BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(DeviceKey.AckOffset), DeviceKey.Ack);
+            lease.KeyChallenge.CopyTo(response, DeviceKey.ChallengeOffset);
+            // A viewer with a pad of its own may give its player place back ("Controller: Off"), as on a console host.
+            if (lease.Slot >= 1) BinaryPrimitives.WriteUInt32LittleEndian(response.AsSpan(PadRelease.AckOffset), PadRelease.Ack);
             // Byte 9: delivery feedback (0x10) and UDP video (0x20), exactly as the console negotiates them. Feedback is
             // acknowledged in response bytes 4..7; the UDP offer (bit63 | port<<32 | token) follows in bytes 8..15.
             if ((request[9] & FeedbackFeature) != 0)
@@ -188,13 +199,26 @@ internal sealed class NativeForwarder : IAsyncDisposable
             }
             peer = new Peer(client, (request[6] & 1) != 0, (request[6] & 2) != 0, lease, capacity, lifetime.Token);
             peer.Udp = udp; udp = null; // owned by the peer from here on
+            if (video is not null)
+            {
+                var link = peer.Link = video.Rates.Add("native", UdpmViewerPlace.IsPrivate(((IPEndPoint)client.Client.RemoteEndPoint!).Address));
+                if (peer.Udp is { } place)
+                {
+                    place.Delay = report => link.OnDelayReport(report.ExcessMinUs, report.ExcessMaxUs, report.Nacks);
+                    place.KeyframeAsked = () => video.Keyframe(link.Active);
+                }
+            }
+            lease.OnKick = peer.Stop;
+            var letGoPeer = peer;
+            lease.LetGo = () => _ = LetGo(letGoPeer);
             lock (gate)
             {
                 if (stopped || authorized is not null && !authorized()) throw new IOException("Remote viewer unavailable.");
                 viewers.Add(peer);
             }
+            KeyframeRequests.Request("native viewer joined");
             await stream.WriteAsync(response, setup.Token);
-            var sending = Send(peer, stream);
+            var sending = Send(peer, stream, video);
             var receiving = Monitor(peer, stream);
             var watching = WatchInput(peer);
             await Task.WhenAny(sending, receiving, watching);
@@ -224,14 +248,57 @@ internal sealed class NativeForwarder : IAsyncDisposable
                 if (report[0] != 1 || report[1] != FeedbackReportSize) throw new IOException("Invalid native feedback report.");
                 continue;
             }
+            if (type[0] == ViewerName.PacketType)
+            {
+                // The viewer's own name (only sent after this host acknowledged the feature): one length byte, then UTF-8.
+                await stream.ReadExactlyAsync(type, peer.Cancel.Token);
+                if (type[0] > ViewerName.MaxBytes) throw new IOException("Invalid viewer name.");
+                byte[] text = new byte[type[0]];
+                await stream.ReadExactlyAsync(text, peer.Cancel.Token);
+                peer.Lease.Name = ViewerName.Clean(Encoding.UTF8.GetString(text));
+                continue;
+            }
+            if (type[0] == DeviceKey.PacketType)
+            {
+                // The viewer's device key, signed over this join's challenge (only sent after this host acknowledged keys).
+                byte[] key = new byte[DeviceKey.PacketSize]; key[0] = type[0];
+                await stream.ReadExactlyAsync(key.AsMemory(1), peer.Cancel.Token);
+                if (DeviceKey.Verify(key, peer.Lease.KeyChallenge) is { } id) peer.Lease.ProveKey(id);
+                continue;
+            }
             // A forwarder with no controller target at all rejects input; a viewer who simply has no pad
             // of its own (limit of an older console) is view-only and its input is read and ignored.
             if (!peer.Input && !registry.CanControl) throw new IOException("No controller target is attached.");
-            int length = type[0] == 2 ? 17 : type[0] <= 3 ? 5 : throw new IOException("Invalid native input type.");
+            int length = type[0] == 2 ? 17 : type[0] <= 3 || type[0] == PadRelease.PacketType && peer.Lease.Slot >= 1 ? 5
+                : throw new IOException("Invalid native input type.");
             byte[] packet = new byte[length]; packet[0] = type[0];
             await stream.ReadExactlyAsync(packet.AsMemory(1), peer.Cancel.Token);
+            packet = Limit(peer.Lease, packet);
             if (peer.Controls is not null && !await peer.Controls.NativeInput(packet)) throw new IOException("Invalid native input packet.");
         }
+    }
+    // The host's switches for this viewer: a blocked pad or touch becomes a released one, a blocked HOME a released HOME.
+    internal static byte[] Limit(ViewerLease lease, byte[] packet)
+    {
+        if (lease.BlocksControls && packet[0] == 2) return PunchController.Packet(0, 0, 0, 0, 0);
+        if (lease.BlocksControls && packet[0] <= 1) return PunchController.TouchPacket(false, 0, 0);
+        if (lease.BlocksHome && packet[0] == 3) return new byte[] { 3, 0, 0, 0, 0 };
+        return packet;
+    }
+    // A switch was turned off while the viewer may be holding something: release it now (a native viewer sends only changes).
+    static async Task LetGo(Peer peer)
+    {
+        if (peer.Controls is null || peer.Cancel.IsCancellationRequested) return;
+        try
+        {
+            if (peer.Lease.BlocksControls)
+            {
+                await peer.Controls.NativeInput(PunchController.Packet(0, 0, 0, 0, 0));
+                await peer.Controls.NativeInput(PunchController.TouchPacket(false, 0, 0));
+            }
+            if (peer.Lease.BlocksHome) await peer.Controls.NativeInput(new byte[] { 3, 0, 0, 0, 0 });
+        }
+        catch (Exception) { }
     }
     async Task WatchInput(Peer peer)
     {
@@ -245,7 +312,7 @@ internal sealed class NativeForwarder : IAsyncDisposable
         }
         finally { if (peer.Controls is not null) try { await peer.Controls.NativeDisconnected(); } catch (Exception) { } }
     }
-    static async Task Send(Peer peer, Stream stream)
+    static async Task Send(Peer peer, Stream stream, ViewerVideo? video)
     {
         byte[] header = new byte[18];
         using var flowLog = OpenFlowLog();
@@ -282,17 +349,21 @@ internal sealed class NativeForwarder : IAsyncDisposable
                     if (previousVideoCapture != 0 && packet.Header.Timestamp >= previousVideoCapture)
                         maxVideoCaptureGapMs = Math.Max(maxVideoCaptureGapMs, (packet.Header.Timestamp - previousVideoCapture) / 1000.0);
                     previousVideoCapture = packet.Header.Timestamp;
-                    maxPublishToSendMs = Math.Max(maxPublishToSendMs, Stopwatch.GetElapsedTime(entry.PublishedAt, writeStart).TotalMilliseconds);
+                    double waited = Stopwatch.GetElapsedTime(entry.PublishedAt, writeStart).TotalMilliseconds;
+                    maxPublishToSendMs = Math.Max(maxPublishToSendMs, waited);
+                    peer.Link?.OnQueueAge(waited);
                     videoPackets++;
                 }
                 else if (packet.Header.IsScreenshot) screenshotPackets++;
                 else if (packet.Header.IsAudio) audioPackets++;
                 // Video and audio leave together as UDPM frames once this viewer's UDP place is bound; everything else stays on TCP.
-                if (!((packet.Header.IsVideo || packet.Header.IsAudio) && peer.Udp is { } udp && await SendMediaUdp(peer, udp, header, packet, deadline.Token)))
+                uint pace = Pace(peer, video);
+                if (!((packet.Header.IsVideo || packet.Header.IsAudio) && peer.Udp is { } udp && await SendMediaUdp(peer, udp, header, packet, pace, deadline.Token)))
                 {
                     await stream.WriteAsync(header, deadline.Token);
                     await stream.WriteAsync(packet.Buffer.Memory, deadline.Token);
                 }
+                if (realVideo) peer.Link?.OnSent(header.Length + packet.Header.DataSize);
                 double writeMs = Stopwatch.GetElapsedTime(writeStart).TotalMilliseconds;
                 maxWriteMs = Math.Max(maxWriteMs, writeMs);
                 maxPending = Math.Max(maxPending, peer.Queue.Pending);
@@ -312,9 +383,17 @@ internal sealed class NativeForwarder : IAsyncDisposable
             finally { packet.Buffer?.Free(); }
         }
     }
-    const uint PaceNormalBps = 20_000_000, PaceKeyframeBps = 45_000_000; // as the console: 2x the 10 Mbps target, keyframes faster
+    const uint PaceNormalBps = 20_000_000; // as the console: 2x the 10 Mbps target
+    // UDP pacing: twice the rate of the stream this viewer receives (the console paces at twice its target), never below the
+    // console's 20 Mbps: pacing a 3-6 Mbps copy at 6-12 Mbps held frames back 150-450 ms per second (0396/0400, was 2-15 ms),
+    // which the viewer felt as added latency. Without per-viewer video, 20 Mbps. Keyframes go 2.25x faster.
+    static uint Pace(Peer peer, ViewerVideo? video)
+    {
+        if (peer.Link is not { } link || video is null) return PaceNormalBps;
+        return (uint)Math.Clamp(2L * link.StreamBps(video.Rates.ConsoleBps), PaceNormalBps, 120_000_000);
+    }
     // True when the packet went out over UDP; false = send it over TCP (UDP place never bound within its window).
-    static async Task<bool> SendMediaUdp(Peer peer, UdpmViewerPlace.Session udp, byte[] header, ReceivedPacket packet, CancellationToken token)
+    static async Task<bool> SendMediaUdp(Peer peer, UdpmViewerPlace.Session udp, byte[] header, ReceivedPacket packet, uint pace, CancellationToken token)
     {
         if (!udp.IsBound && !await udp.WaitBound(token)) { peer.Udp = null; udp.Dispose(); return false; }
         if (!udp.Alive) throw new IOException("UDP media viewer went silent.");
@@ -325,7 +404,7 @@ internal sealed class NativeForwarder : IAsyncDisposable
             header.CopyTo(wire, 0); packet.Buffer.Memory.CopyTo(wire.AsMemory(header.Length));
             bool audio = packet.Header.IsAudio;
             bool key = !audio && (packet.Header.IsScreenshot || IsKeyframe(wire.AsSpan(0, size)));
-            if (!audio) udp.Sender.SetPace(key ? PaceKeyframeBps : PaceNormalBps);
+            if (!audio) udp.Sender.SetPace(key ? (uint)Math.Min(270_000_000L, pace * 9L / 4) : pace);
             long id = await udp.Sender.SendFrame(audio ? UdpmWire.TypeAudio : UdpmWire.TypeVideo, wire.AsMemory(0, size), (ulong)MonotonicClock.MicrosecondsNow,
                 key ? UdpmWire.FlagKeyframe : (byte)0, token);
             if (id < 0) throw new IOException("UDP media send failed.");
@@ -363,24 +442,52 @@ internal sealed class NativeForwarder : IAsyncDisposable
         catch (Exception) { return null; }
     }
     // Borrowed buffer: called synchronously on the capture reader after replay expansion.
+    // Peers are stopped after the walk over `viewers`: Stop cancels the peer's token, which can run its Handle clean-up inline on
+    // this thread, and that clean-up removes the peer from `viewers` (the lock is re-entrant), ending the walk with an exception.
     internal void Publish(ReceivedPacket packet)
     {
+        List<Peer>? stopping = null;
         lock (gate)
         {
-            if (authorized is not null && !authorized()) { foreach (var each in viewers) each.Stop(); return; }
-            if (packet.Buffer is null) return;
-            foreach (var peer in viewers)
+            if (authorized is not null && !authorized()) stopping = new List<Peer>(viewers);
+            else if (packet.Buffer is not null)
             {
-                if (packet.Header.IsVideo && !peer.Video || packet.Header.IsAudio && !peer.Audio) continue;
-                if (!peer.Queue.TryPublish(packet)) peer.Stop();
+                // A viewer on a lower-rate copy does not get the console's video (audio and HOME pictures still go to everyone)
+                bool stream = packet.Header.IsVideo && !packet.Header.IsScreenshot;
+                bool key = stream && ViewerTranscoder.IsKeyframe(packet.Buffer.Span);
+                foreach (var peer in viewers)
+                {
+                    if (packet.Header.IsVideo && !peer.Video || packet.Header.IsAudio && !peer.Audio) continue;
+                    if (stream && peer.Link is { } link && !link.Accept(0, key)) continue;
+                    if (!peer.Queue.TryPublish(packet)) (stopping ??= new()).Add(peer);
+                }
             }
         }
+        if (stopping is not null) foreach (var peer in stopping) peer.Stop();
     }
-    internal void DisconnectViewer() { lock (gate) foreach (var peer in viewers) peer.Stop(); }
+    // A lower-rate copy's packet, for the viewers on that copy (or moving to it at this keyframe).
+    internal void PublishCopy(uint source, ReceivedPacket packet, bool keyframe)
+    {
+        List<Peer>? stopping = null;
+        lock (gate)
+        {
+            if (packet.Buffer is null || authorized is not null && !authorized()) return;
+            foreach (var peer in viewers)
+                if (peer.Video && peer.Link is { } link && link.Accept(source, keyframe) && !peer.Queue.TryPublish(packet)) (stopping ??= new()).Add(peer);
+        }
+        if (stopping is not null) foreach (var peer in stopping) peer.Stop();
+    }
+    internal void DisconnectViewer()
+    {
+        List<Peer> all; lock (gate) all = new List<Peer>(viewers);
+        foreach (var peer in all) peer.Stop();
+    }
     public async ValueTask DisposeAsync()
     {
         Task? accept;
-        lock (gate) { if (stopped) return; stopped = true; lifetime.Cancel(); listener.Stop(); foreach (var peer in viewers) peer.Stop(); accept = accepting; }
+        List<Peer> all;
+        lock (gate) { if (stopped) return; stopped = true; lifetime.Cancel(); listener.Stop(); all = new List<Peer>(viewers); accept = accepting; }
+        foreach (var peer in all) peer.Stop();
         if (accept is not null) await accept.ConfigureAwait(false);
         Task[] pending; lock (gate) pending = new List<Task>(handlers).ToArray();
         await Task.WhenAll(pending).ConfigureAwait(false);

@@ -57,12 +57,13 @@ namespace NxRemotePlay.Client.Targets.Player
                 return new AudioPlayerTarget();
         }
 
-        static OutStream? MakeVideoStream(bool hasVideo)
+        // Network sources already hold pictures for even playout (Sources/UdpmClient.cs); a USB source gets the same in the player.
+        static OutStream? MakeVideoStream(StreamingSource source)
         {
-            if (!hasVideo)
+            if (!source.Options.HasVideo)
                 return null;
 
-            return new DecodeH264Target();
+            return new DecodeH264Target(smoothUsb: source is UsbStreamingSource);
         }
 
         public void UseSyncManager(StreamSynchronizationHelper manager)
@@ -74,7 +75,7 @@ namespace NxRemotePlay.Client.Targets.Player
         }
 
         public PlayerManager(StreamingSource source, CancellationTokenSource cancel) :
-            base(source, MakeVideoStream(source.Options.HasVideo), MakeAudioStream(source.Options.HasAudio), cancel)
+            base(source, MakeVideoStream(source),MakeAudioStream(source.Options.HasAudio), cancel)
         {
             VideoTarget = base.VideoTarget as DecodeH264Target;
             AudioTarget = base.AudioTarget as BaseAudioPlayerTarget;
@@ -161,6 +162,8 @@ namespace NxRemotePlay.Client.Targets.Player
         public DecoderContext Decoder { get; private set; }
         FormatConverterContext Converter; // Initialized only when the decoder output format doesn't match the SDL texture format
 
+        public object TextureLock;
+        public long TextureUpdates;   // counts uploaded pictures; the upscaler uses it to tell a new picture from a redraw
         public IntPtr TargetTexture;
         public SDL_Rect TargetTextureSize;
 
@@ -236,26 +239,37 @@ namespace NxRemotePlay.Client.Targets.Player
                     return false;
             }
 
+            // the screenshot fills the texture at whatever size the stream last set it to
+            int outW = TargetTextureSize.w, outH = TargetTextureSize.h;
+            if (jpegYuvFrame != null && (jpegYuvFrame->width != outW || jpegYuvFrame->height != outH))
+            {
+                var old = jpegYuvFrame;
+                av_frame_free(&old);
+                jpegYuvFrame = null;
+            }
             if (jpegYuvFrame == null)
             {
                 jpegYuvFrame = av_frame_alloc();
                 jpegYuvFrame->format = (int)TargetDecodingFormat;
-                jpegYuvFrame->width = StreamInfo.VideoWidth;
-                jpegYuvFrame->height = StreamInfo.VideoHeight;
+                jpegYuvFrame->width = outW;
+                jpegYuvFrame->height = outH;
                 av_frame_get_buffer(jpegYuvFrame, 32).AssertZero("Couldn't allocate the buffer for the screenshot frame");
             }
 
-            if (jpegToYuvConverter == null || jpegDecodeFrame->width != lastJpegWidth || jpegDecodeFrame->height != lastJpegHeight)
+            if (jpegToYuvConverter == null || jpegDecodeFrame->width != lastJpegWidth || jpegDecodeFrame->height != lastJpegHeight ||
+                outW != lastJpegOutWidth || outH != lastJpegOutHeight)
             {
                 if (jpegToYuvConverter != null)
                     sws_freeContext(jpegToYuvConverter);
 
                 lastJpegWidth = jpegDecodeFrame->width;
                 lastJpegHeight = jpegDecodeFrame->height;
+                lastJpegOutWidth = outW;
+                lastJpegOutHeight = outH;
 
                 jpegToYuvConverter = sws_getContext(
                     jpegDecodeFrame->width, jpegDecodeFrame->height, (AVPixelFormat)jpegDecodeFrame->format,
-                    StreamInfo.VideoWidth, StreamInfo.VideoHeight, TargetDecodingFormat,
+                    outW, outH, TargetDecodingFormat,
                     SWS_FAST_BILINEAR, null, null, null);
 
                 if (jpegToYuvConverter == null)
@@ -269,15 +283,33 @@ namespace NxRemotePlay.Client.Targets.Player
             return true;
         }
 
-        int lastJpegWidth = -1, lastJpegHeight = -1;
+        int lastJpegWidth = -1, lastJpegHeight = -1, lastJpegOutWidth = -1, lastJpegOutHeight = -1;
 
-        void InitSDLRenderTexture()
+        void InitSDLRenderTexture() => CreateSDLRenderTexture(StreamInfo.VideoWidth, StreamInfo.VideoHeight);
+
+        // The console sends 1280x720 or, for a full-size docked picture, 1920x1080: the texture follows the
+        // decoded size so a 1080p picture is shown whole instead of cropped to its top-left 1280x720.
+        unsafe void FitTextureTo(AVFrame* pic)
+        {
+            if (pic->width <= 0 || pic->height <= 0 || (pic->width == TargetTextureSize.w && pic->height == TargetTextureSize.h))
+                return;
+            Program.DebugLog($"Video size {TargetTextureSize.w}x{TargetTextureSize.h} -> {pic->width}x{pic->height}");
+            lock (TextureLock)
+            {
+                var old = TargetTexture;
+                CreateSDLRenderTexture(pic->width, pic->height);
+                if (old != IntPtr.Zero)
+                    SDL_DestroyTexture(old);
+            }
+        }
+
+        void CreateSDLRenderTexture(int width, int height)
         {
             Program.SdlCtx.BugCheckThreadId();
 
             var tex = SDL_CreateTexture(Program.SdlCtx.RendererHandle, TargetTextureFormat,
                 (int)SDL_TextureAccess.SDL_TEXTUREACCESS_STREAMING,
-                StreamInfo.VideoWidth, StreamInfo.VideoHeight).AssertNotNull(SDL_GetError);
+                width, height).AssertNotNull(SDL_GetError);
 
             if (Program.Options.Debug.Log)
             {
@@ -292,8 +324,9 @@ namespace NxRemotePlay.Client.Targets.Player
                     }
             }
 
-            TargetTextureSize = new SDL_Rect() { x = 0, y = 0, w = StreamInfo.VideoWidth, h = StreamInfo.VideoHeight };
+            TargetTextureSize = new SDL_Rect() { x = 0, y = 0, w = width, h = height };
             TargetTexture = tex;
+            TextureLock ??= new object();
         }
 
         unsafe void InitVideoDecoder(string? name)
@@ -377,6 +410,7 @@ namespace NxRemotePlay.Client.Targets.Player
                 VideoFlowStats.Presented();
                 // TODO: this call is needed only with opengl on linux (and not on every linux install i tested) where TextureUpdate must be called by the main thread,
                 // Check if are there any performance improvements by moving this to the decoder thread on other OSes
+                FitTextureTo(Decoder.RenderFrame);
                 UpdateSDLTexture(Decoder.RenderFrame);
 
                 return true;
@@ -387,6 +421,7 @@ namespace NxRemotePlay.Client.Targets.Player
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         unsafe void UpdateSDLTexture(AVFrame* pic)
         {
+            TextureUpdates++;
             if (pic->linesize[0] > 0 && pic->linesize[1] > 0 && pic->linesize[2] > 0)
             {
                 SDL_UpdateYUVTexture(TargetTexture, ref TargetTextureSize,
@@ -437,6 +472,17 @@ namespace NxRemotePlay.Client.Targets.Player
                     }
                 }
 
+                // a new picture size (720p <-> 1080p) needs a converter of that size
+                if (Converter.Converter != null &&
+                    (Decoder.ReceiveFrame->width != Converter.Frame->width || Decoder.ReceiveFrame->height != Converter.Frame->height))
+                {
+                    var oldFrame = Converter.Frame;
+                    sws_freeContext(Converter.Converter);
+                    av_frame_free(&oldFrame);
+                    Converter = InitializeConverter(Decoder.ReceiveFrame->width, Decoder.ReceiveFrame->height, Decoder.CodecCtx->pix_fmt);
+                    Decoder.RenderFrame = Converter.Frame;
+                }
+
                 if (Converter.Converter != null)
                 {
                     var source = Decoder.ReceiveFrame;
@@ -458,12 +504,16 @@ namespace NxRemotePlay.Client.Targets.Player
             }
         }
 
-        unsafe static FormatConverterContext InitializeConverter(AVCodecContext* codecctx)
+        unsafe static FormatConverterContext InitializeConverter(AVCodecContext* codecctx) =>
+            InitializeConverter(codecctx->width, codecctx->height, codecctx->pix_fmt);
+
+        // Converts to the decoded size; the texture follows that size (FitTextureTo).
+        unsafe static FormatConverterContext InitializeConverter(int width, int height, AVPixelFormat format)
         {
             AVFrame* dstframe = null;
             SwsContext* swsContext = null;
 
-            Program.DebugLog($"Initializing converter for {codecctx->pix_fmt}");
+            Program.DebugLog($"Initializing converter for {format} {width}x{height}");
 
             dstframe = av_frame_alloc();
 
@@ -471,12 +521,12 @@ namespace NxRemotePlay.Client.Targets.Player
                 throw new Exception("Couldn't allocate the the converted frame");
 
             dstframe->format = (int)TargetDecodingFormat;
-            dstframe->width = StreamInfo.VideoWidth;
-            dstframe->height = StreamInfo.VideoHeight;
+            dstframe->width = width;
+            dstframe->height = height;
 
             av_frame_get_buffer(dstframe, 32).AssertZero("Couldn't allocate the buffer for the converted frame");
 
-            swsContext = sws_getContext(codecctx->width, codecctx->height, codecctx->pix_fmt,
+            swsContext = sws_getContext(width, height, format,
                                         dstframe->width, dstframe->height, (AVPixelFormat)dstframe->format,
                                         SWS_FAST_BILINEAR, null, null, null);
 

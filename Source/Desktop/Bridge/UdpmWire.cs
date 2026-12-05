@@ -58,6 +58,13 @@ internal static class UdpmWire
             BinaryPrimitives.ReadUInt32LittleEndian(d[20..]), BinaryPrimitives.ReadUInt32LittleEndian(d[24..]), BinaryPrimitives.ReadUInt32LittleEndian(d[28..]),
             BinaryPrimitives.ReadUInt32LittleEndian(d[32..]), BinaryPrimitives.ReadUInt32LittleEndian(d[36..])); return true;
     }
+    internal static bool TryReadCongestion(ReadOnlySpan<byte> d, uint session, out Congestion c)
+    {
+        c = default; if (!CheckPrefix(d, CongestionSize, TypeCongestion, session)) return false;
+        Span<uint> w = stackalloc uint[7];
+        for (int i = 0; i < w.Length; i++) w[i] = BinaryPrimitives.ReadUInt32LittleEndian(d[(8 + 4 * i)..]);
+        c = new Congestion(w[0], w[1], w[2], w[3], w[4], w[5], w[6]); return true;
+    }
     internal static bool TryReadKeyframeRequest(ReadOnlySpan<byte> d, uint session, out uint lastGoodFrameId)
     {
         lastGoodFrameId = 0; if (!CheckPrefix(d, KeyframeRequestSize, TypeKeyframeRequest, session)) return false;

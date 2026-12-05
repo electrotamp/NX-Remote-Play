@@ -72,7 +72,7 @@ internal static class OwnerKeyEnrollment
         using var client = new TcpClient { NoDelay = true };
         await client.ConnectAsync(address.Host, address.Port, timeout.Token).ConfigureAwait(false);
         var stream = client.GetStream();
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(OwnerEnrollmentProtocol.Command + "\n"), timeout.Token).ConfigureAwait(false);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(OwnerEnrollmentProtocol.Command + Core.UpdateCheck.RendezvousTag + "\n"), timeout.Token).ConfigureAwait(false);
         using var exchange = new OwnerEnrollmentProtocol.Client(id, password);
         await OwnerEnrollmentProtocol.WriteFrame(stream, exchange.Hello(), timeout.Token).ConfigureAwait(false);
         byte[] reply;
@@ -93,7 +93,7 @@ internal static class OwnerKeyEnrollment
         udp.Connect(addresses[0], address.Port);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         timeout.CancelAfter(3000);
-        await udp.SendAsync(Encoding.ASCII.GetBytes($"REGISTER {id} {password}"), timeout.Token).ConfigureAwait(false);
+        await udp.SendAsync(Encoding.ASCII.GetBytes($"REGISTER {id} {password}{Core.UpdateCheck.RendezvousTag}"), timeout.Token).ConfigureAwait(false);
         var reply = Encoding.ASCII.GetString((await udp.ReceiveAsync(timeout.Token).ConfigureAwait(false)).Buffer);
         return reply == $"REGISTERED {id} {password}";
     }

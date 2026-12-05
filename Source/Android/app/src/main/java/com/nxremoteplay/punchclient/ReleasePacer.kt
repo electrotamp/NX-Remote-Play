@@ -11,7 +11,7 @@ import kotlin.concurrent.thread
 /**
  * Hands decoded pictures to the display one per refresh. Releasing a picture when its packet happens to
  * be handled (or at a render time the platform does not honour) lets two pictures land in the same
- * refresh and costs the one before it (measured on the S24+: about 10-16% of pictures never reached the
+ * refresh and costs the one before it (measured on a phone: about 10-16% of pictures never reached the
  * screen). Here a thread takes pictures out of the decoder as soon as they are ready, and a Choreographer
  * callback releases the newest due picture at each display refresh. Future pictures stay queued until
  * their presentation time; obsolete decoded pictures are discarded after a network stall. [maxHeld]

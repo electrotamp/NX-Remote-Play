@@ -90,6 +90,7 @@ static int emit(UdpmSender* s, uint8_t* dg, size_t len)
 	}
 	const int rc = s->send(s->io, dg, len);
 	if (rc < 0) { return rc; }
+	s->stats.datagrams++;
 	s->stats.bytes += len;
 	return 0;
 }
@@ -98,10 +99,19 @@ int64_t UdpmSenderSendFrame(UdpmSender* s, uint8_t type, const uint8_t* frame, u
 	uint64_t timestamp_us, uint8_t flags)
 {
 	if (type < UdpmType_Video || type > UdpmType_Probe || !size) return -1;
-	const unsigned S = s->cfg.shard_size, K = s->cfg.max_data_shards;
-	const uint32_t blockBytes = S * K;
+	unsigned S = s->cfg.shard_size;
+	const unsigned K = s->cfg.max_data_shards;
+	uint32_t blockBytes = S * K;
 	const uint32_t blocks = (size + blockBytes - 1) / blockBytes;
 	if (blocks > 255) return -1;
+	// A one-block frame (an Opus audio frame, a menu-screen P frame) gets shards just big enough for it instead of
+	// full ones padded with zeros. ceil(size / ceil(size / S)) keeps the data-shard count the receivers derive from
+	// frame_size and shard_size. Probes keep full shards: they measure what full-size datagrams can do.
+	if (blocks == 1 && type != UdpmType_Probe) {
+		const unsigned k = (size + S - 1) / S;
+		S = (size + k - 1) / k;
+		blockBytes = S * K;
+	}
 	const uint32_t frameId = s->next_frame_id[type]++;
 
 	UdpmShardHeader h;
@@ -113,7 +123,10 @@ int64_t UdpmSenderSendFrame(UdpmSender* s, uint8_t type, const uint8_t* frame, u
 		const uint32_t off = b * blockBytes;
 		const uint32_t len = size - off < blockBytes ? size - off : blockBytes;
 		const unsigned k = (len + S - 1) / S;
-		const unsigned m = UdpmSenderParityFor(&s->cfg, k);
+		unsigned m = UdpmSenderParityFor(&s->cfg, k);
+		// A 20 ms audio frame is one small shard: one parity copy still rebuilds a single loss at once, and NACK
+		// covers the rest. The second copy cost 50 datagrams a second. Video keeps its two-shard minimum.
+		if (type == UdpmType_Audio && k == 1 && m > 1) m = 1;
 		const uint8_t* data[UDPM_MAX_DATA_SHARDS];
 		for (unsigned d = 0; d < k; d++) {
 			const uint32_t so = off + d * S;
@@ -138,6 +151,7 @@ int64_t UdpmSenderSendFrame(UdpmSender* s, uint8_t type, const uint8_t* frame, u
 			const size_t dlen = UDPM_HEADER_SIZE + S;
 			cache(s, &h, s->datagram, dlen);
 			if (emit(s, s->datagram, dlen) < 0) return -1;
+			if (i >= k) s->stats.parity_datagrams++;
 		}
 	}
 	s->stats.frames++;

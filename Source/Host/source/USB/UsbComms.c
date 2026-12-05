@@ -687,6 +687,13 @@ size_t usbSerialReadEx(void *buffer, size_t size, u32 interface, u64 timeout)
     return transferredSize;
 }
 
+// A fenced endpoint refuses every transfer until USB is initialised again (see UsbTransferWait.h).
+bool usbSerialFenced(void)
+{
+    const usbCommsInterface *inter = &g_usbCommsInterfaces[0];
+    return inter->initialized && (inter->fenced_in || inter->fenced_out);
+}
+
 size_t usbSerialRead(void *buffer, size_t size, u64 timeout)
 {
     return usbSerialReadEx(buffer, size, 0, timeout);

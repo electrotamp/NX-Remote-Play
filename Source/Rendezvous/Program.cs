@@ -7,6 +7,11 @@ class Program
 	// Default shared UDP/TCP signaling port.
 	const int DefaultPort = 7921;
 
+	// Created beside the executable on first start; edit it to change which app versions may connect.
+	const string AcceptedVersionsFile = "accepted-versions.txt";
+	const string AnnouncementsFile = "announcements.txt";
+	const string DefaultAcceptedVersion = "1.0.0-beta.2";
+
 	static async Task<int> Main(string[] args)
 	{
         if(args.Length==3&&args[0]=="--enroll"){
@@ -47,6 +52,12 @@ class Program
         Console.WriteLine("Automatic USB hosting support enabled. Native clients use the existing ID/password and port.");
 		var server = new RendezvousServer(ownership);
 		server.Log += line => Console.WriteLine($"{DateTime.Now:HH:mm:ss} {line}");
+		string versionsPath = Path.Combine(AppContext.BaseDirectory, AcceptedVersionsFile);
+		server.Versions = VersionGate.FromFile(versionsPath, DefaultAcceptedVersion);
+		Console.WriteLine($"Accepted app versions: {server.Versions.Describe()} (edit {versionsPath})");
+		string announcementsPath = Path.Combine(AppContext.BaseDirectory, AnnouncementsFile);
+		server.Announced = Announcements.FromFile(announcementsPath);
+		Console.WriteLine($"Announcements: {server.Announced.Count} (edit {announcementsPath})");
 
 		using var cts = new CancellationTokenSource();
 		Console.CancelKeyPress += (_, e) =>
@@ -85,5 +96,8 @@ class Program
 		Console.WriteLine("UDP:  REGISTER [<id> <pw>] -> REGISTERED <id> <pw> | REFRESH <id> <pw> -> OK|WAKE");
 		Console.WriteLine("      PUNCHWAKE <id> <pw> -> OK | UNREGISTER <id> <pw> | CONNECT <id> <pw> -> PEER");
 		Console.WriteLine("TCP:  PUNCHHOST <id> <pw> -> OK ... PEER <ip:port> | PUNCHJOIN <id> <pw> -> OK <host ip:port>");
+		Console.WriteLine($"Every text command ends with V=<app version>. {AcceptedVersionsFile} beside the executable lists the");
+		Console.WriteLine("accepted versions, one per line, or \"all\"; other versions get ERR UPDATE. Changes apply without a restart.");
+		Console.WriteLine($"{AnnouncementsFile} beside the executable holds the messages the apps scroll in their banner (ANNOUNCE <app>).");
 	}
 }

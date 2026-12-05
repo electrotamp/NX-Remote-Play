@@ -34,8 +34,8 @@ import kotlinx.coroutines.delay
 // floating hamburger
 // circle, draggable anywhere (position remembered), fading when idle, that stays when the touch
 // controls are hidden.
-// Menu: Home (stream only), Controller > (edit layout, hide/show controls, vibration / reset),
-// Exit.
+// Menu: Home and Controller: On/Off (stream only), On-screen buttons > (edit layout, hide/show
+// controls, vibration / reset), Exit.
 // It is an ordinary overlay in the app window; a tap anywhere else only closes it and never reaches
 // the console.
 
@@ -48,6 +48,9 @@ internal fun StreamMenu(
     onHome: (() -> Unit)?,
     exitLabel: String,
     onExit: () -> Unit,
+    // Stream only: whether this phone's controls reach the console; the row flips it in place.
+    controllerOn: Boolean? = null,
+    onControllerChange: (Boolean) -> Unit = {},
 ) {
     val ctx = LocalContext.current
     val density = LocalDensity.current
@@ -70,6 +73,7 @@ internal fun StreamMenu(
         var faded by remember { mutableStateOf(false) }
         var editing by remember { mutableStateOf(false) }
         var controlsShown by remember(controller) { mutableStateOf(controller?.controlsVisible ?: false) }
+        var controllerState by remember { mutableStateOf(controllerOn) }
 
         LaunchedEffect(activity, open) {
             faded = false
@@ -94,8 +98,10 @@ internal fun StreamMenu(
                         activity++
                     }
                 })
-            val rows = if (sub) 4 else (if (onHome != null) 3 else 2)
-            val panelW = with(density) { 210.dp.toPx() }
+            val rows =
+                if (sub) 4
+                else 2 + (if (onHome != null) 1 else 0) + (if (controllerState != null) 1 else 0)
+            val panelW = with(density) { 250.dp.toPx() }
             val panelH = with(density) { (rows * 52 + 8).dp.toPx() }
             val gap = with(density) { 8.dp.toPx() }
             val px =
@@ -106,7 +112,7 @@ internal fun StreamMenu(
                 else (posY - gap - panelH).coerceAtLeast(gap)
             Column(
                 Modifier.offset { IntOffset(px.roundToInt(), py.roundToInt()) }
-                    .width(210.dp)
+                    .width(250.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(MenuBg)
                     .border(1.dp, MenuBorder, RoundedCornerShape(16.dp))
@@ -118,7 +124,13 @@ internal fun StreamMenu(
                             open = false
                             onHome()
                         }
-                    if (controller != null) MenuItem("Controller  ›") { sub = true }
+                    controllerState?.let { on ->
+                        MenuItem(if (on) "Controller: On" else "Controller: Off") {
+                            controllerState = !on
+                            onControllerChange(!on)
+                        }
+                    }
+                    if (controller != null) MenuItem("On-screen buttons  ›") { sub = true }
                     MenuItem(exitLabel) {
                         open = false
                         onExit()

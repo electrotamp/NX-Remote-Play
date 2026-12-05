@@ -40,16 +40,17 @@ namespace NxRemotePlay.Client.Core
                 if (Program.SdlCtx is not null)
                 {
                     SDL.SDL_GetRendererInfo(Program.SdlCtx.RendererHandle, out var info);
-                    sb.AppendLine("Graphics mode: " + Marshal.PtrToStringAnsi(info.name) + (GUI.GlUpscaler.Working ? " (upscaler on)" : ""));
+                    sb.AppendLine("Graphics mode: " + Marshal.PtrToStringAnsi(info.name) + (Upscaling.UpscaleEngine.Working ? " (upscaler on)" : ""));
                 }
             }
             catch (Exception) { }
-            sb.AppendLine($"Upscaler: setting {o.Upscale} (sharpness {o.UpscaleStrength}), state {GUI.GlUpscaler.Status}");
+            sb.AppendLine($"Upscaler: setting {o.UpscaleMethod} (sharpness {o.UpscaleStrength}, output {Upscaling.UpscaleEngine.OutputLabel(o.UpscaleOutputHeight)}, frames {(o.UpscaleFrames > 1 ? "2x" : "stream rate")}), state {Upscaling.UpscaleEngine.Status}");
+            sb.AppendLine("Upscaler details: " + Upscaling.UpscaleEngine.Describe());
             sb.AppendLine();
             sb.AppendLine("Settings that change behaviour:");
             sb.AppendLine($"  scale mode {o.RendererScale}, software rendering {o.ForceSoftwareRenderer}, decoder {o.DecoderName ?? "Automatic"}, audio mode {o.AudioPlayerMode}");
             sb.AppendLine($"  uncap streaming {o.UncapStreaming}, uncap GUI {o.UncapGUI}, FPS overlay {o.ShowFpsOverlay}, hotkeys {o.PlayerHotkeys}");
-            sb.AppendLine($"  USB streaming mode {o.Streaming.Kind}, audio batching {o.Streaming.AudioBatching}, console screen off {o.Streaming.TurnOffConsoleScreen}");
+            sb.AppendLine($"  USB streaming mode {o.Streaming.Kind}, audio batching {o.Streaming.AudioBatching}, console screen off {o.Streaming.TurnOffConsoleScreen}, 1080p over USB {o.Streaming.UsbDockedPicture}");
             sb.AppendLine($"  gamepad forwarding {o.DesktopGamepad}, gamepad controls the app {o.ControllerInput}, Guide button {o.GuideButton}");
             sb.AppendLine($"  browser sharing {o.DesktopBrowserSharing}, public sharing {o.DesktopBrowserPublicSharing}, router ports {o.DesktopBrowserRouterMapping}");
             var dir = diagnosticsDirectoryOverride ?? DiagnosticsDirectory();
@@ -62,6 +63,12 @@ namespace NxRemotePlay.Client.Core
                     sb.AppendLine($"{f.LastWriteTime:yyyy-MM-dd HH:mm}  {f.Length,10:N0} B  {f.Name}");
             }
             catch (Exception) { sb.AppendLine("(none)"); }
+            // Dumps are not put in the zip: they are large and hold the app's memory. Listed so a helper can ask for one.
+            sb.AppendLine().AppendLine("---- crash dumps (" + (CrashDumps.Enabled ? "on" : "off") + ") ----");
+            var dumps = CrashDumps.List(Path.Combine(dir, "CrashDumps"));
+            if (dumps.Length == 0) sb.AppendLine("(none)");
+            foreach (var f in dumps)
+                sb.AppendLine($"{f.LastWriteTime:yyyy-MM-dd HH:mm}  {f.Length,14:N0} B  CrashDumps\\{f.Name}");
             return sb.ToString();
         }
 

@@ -73,7 +73,7 @@ namespace NxRemotePlay.Client.GUI.Components
             SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
 
             // the upscaler reads the video planes with the graphics card's own linear filtering
-            SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, GlUpscaler.WantsOpenGlRenderer ? "linear" : Program.Options.ScaleHintForSDL);
+            SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, Upscaling.UpscaleEngine.WantsOpenGlRenderer ? "linear" : Program.Options.ScaleHintForSDL);
 
             SDLThreadId = Thread.CurrentThread.ManagedThreadId;
         }
@@ -95,9 +95,9 @@ namespace NxRemotePlay.Client.GUI.Components
             var flags = Program.Options.ForceSoftwareRenderer ? SDL_RendererFlags.SDL_RENDERER_SOFTWARE :
                 (SDL_RendererFlags.SDL_RENDERER_ACCELERATED | SDL_RendererFlags.SDL_RENDERER_PRESENTVSYNC);
 
-            if (GlUpscaler.WantsOpenGlRenderer) SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");   // the upscaler needs shaders
+            if (Upscaling.UpscaleEngine.WantsOpenGlRenderer) SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");   // the upscaler needs shaders
             var renderer = SDL_CreateRenderer(WindowHandle, -1, flags);
-            if (renderer == 0 && GlUpscaler.WantsOpenGlRenderer)
+            if (renderer == 0 && Upscaling.UpscaleEngine.WantsOpenGlRenderer)
             {
                 Program.LogError("renderer", "the OpenGL renderer could not be created (" + SDL_GetError() + "), using the default one without upscaling");
                 SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
@@ -234,6 +234,7 @@ namespace NxRemotePlay.Client.GUI.Components
         {
             if (RendererHandle != IntPtr.Zero)
             {
+                Upscaling.UpscaleEngine.RendererEnding();   // the upscaler releases its OpenGL work while this renderer's context exists
                 SDL_DestroyRenderer(RendererHandle);
                 RendererHandle = IntPtr.Zero;
             }

@@ -25,7 +25,13 @@ namespace NxRemotePlay.Client.GUI;
 // Desktop interface; capture and decoding are handled by the shared player.
 internal sealed partial class DesktopView : View
 {
-    public DesktopView(ClientApp owner) : base(owner) { RenderMode = Program.Options.UncapStreaming ? FramerateCapOptions.Uncapped() : FramerateCapOptions.Target(60); }
+    public DesktopView(ClientApp owner) : base(owner) { RenderMode = Program.Options.UncapStreaming ? FramerateCapOptions.Uncapped() : MenuPace; }
+    // The menus redraw at most 60 times a second. A stream is drawn in step with the monitor instead: a 60 Hz timer on a 144 Hz
+    // screen showed each picture for an uneven number of refreshes. The limit left on is only for a display without vertical sync.
+    static readonly FramerateCapOptions MenuPace = FramerateCapOptions.Target(60), StreamPace = FramerateCapOptions.Target(500);
+    bool streamPaced;
+    string loggedConnectFailure = "";
+    long loggedConnectFailureAt;
     enum Page { Home, Join, Settings }
     Page page;
     string id = Program.Options.LastRelayId, password = Program.Options.LastRelayPassword ?? "", server = NxRemotePlay.Client.Core.ServerAddress.Effective(Program.Options);
@@ -51,6 +57,7 @@ internal sealed partial class DesktopView : View
     Task<DesktopBrowserSession>? browserStarting;
     CancellationTokenSource? bridgeLifetime;
     Mp4Output? recorder;
+    bool recorderStarting;
     // hideText hides EVERYTHING drawn over the stream (status, links, bitrate, menu, footer, errors) except its own
     // always-visible toggle button; also toggled with the H key.
     bool streamMenu, hideText;
@@ -90,7 +97,10 @@ internal sealed partial class DesktopView : View
         logo = Image.FromFile(Owner, Path.Combine(assets, "app_logo.png"));
         joycon = Image.FromFile(Owner, Path.Combine(assets, "connect_joycon_wireless.png"));
         Owner.OnExit += CancelLifetime;
+        {
             UpdateCheck.Start();
+            ServerAnnouncements.Start(lifetime.Token);
+        }
     }
     void CancelLifetime() { Disconnect(); lifetime.Cancel(); }
     public override void ResolutionChanged() => player?.ResolutionChanged();
@@ -110,6 +120,15 @@ internal sealed partial class DesktopView : View
         usbHold = false; usbHoldUnplugged = false; usbUnavailable = false; usbManual = true; driverTried = false;
         usbError = ""; error = ""; nextScan = 0;
         status = "Looking for a USB Switch...";
+    }
+    // A setting the console reads at connect time changed (1080p picture over USB): end the USB session and open the Switch again
+    // at once, so the new choice applies without unplugging it.
+    void ReconnectUsb(string why)
+    {
+        if (!usbSession || player is null && connecting is null) return;
+        Disconnect();
+        OpenUsbByHand();
+        Notify("Reconnecting", why, AccentBlue, 4, group: "usb");
     }
     bool SettingsVisible => connecting is null && page == Page.Settings && (player is null || streamSettings);
     public override bool WantsPadActions => SettingsVisible && !modalOpen;
@@ -171,6 +190,8 @@ internal sealed partial class DesktopView : View
     // Esc / the controller's back button leave full screen. They never end a stream: only the Disconnect button does that.
     public override void BackPressed()
     {
+        if (kbShown) { kbBackRequest = true; return; }      // B closes the on-screen keyboard first
+        if (editShown) { editClose = true; return; }        // then the settings text dialog
         if (Program.SdlCtx.IsFullscreen) { Program.SdlCtx.SetFullScreen(false); return; }
         if (player is not null) { if (streamSettings) { streamSettings = false; page = Page.Home; } return; }
         if (connecting is not null) UserDisconnect();
@@ -248,18 +269,146 @@ internal sealed partial class DesktopView : View
         player?.Destroy(Math.Max(0, DisconnectBudgetMilliseconds - (int)budget.ElapsedMilliseconds)); player = null;
         session?.Dispose(); session = null; punch = null;
         status = "Ready";
-        rotation = 0; streamMenu = false;
+        rotation = 0; streamMenu = false; infoOpen = false;
         nextScan = ImGui.GetTime() + 2;
     }
     void BeginConnection(Func<CancellationTokenSource, Task<PlayerManager>> connect, bool viaUsb)
     {
-        error = ""; usbSession = viaUsb;
+        error = ""; usbSession = viaUsb; focusPending = true;   // the connecting screen's Cancel takes the focus
         session = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         session.CancelAfter(65000);
         status = viaUsb ? "Opening the USB Switch..." : "Connecting...";
         if (viaUsb) Notify("USB Switch detected", "Opening it...", AccentBlue, 3, group: "usb");
         connecting = Task.Run(() => connect(session));
     }
+    // The Join page, laid out like the Android app's: a title, one line of help, the two code boxes side by side, then Join.
+    float joinPanelBottom = 552;
+    FieldSpec? joinIdSpec, joinPasswordSpec;
+    int lastJoinFrame = -10;   // the frame the Join page was last drawn: a gap means it has just been opened
+
+    // The two code boxes. A full Session ID moves on to the Password; a full Password hides the keyboard and highlights Join.
+    FieldSpec JoinSpec(bool password)
+    {
+        if (joinIdSpec is null || joinPasswordSpec is null)
+        {
+            joinIdSpec = new() { Id = "Session ID", Title = "Session ID", Get = () => id, Set = value => id = value, Kind = KbKind.Code, Max = 5 };
+            joinPasswordSpec = new() { Id = "Password", Title = "Password", Get = () => this.password, Set = value => this.password = value, Kind = KbKind.Code, Max = 5 };
+            joinIdSpec.Next = () => GoTo(joinPasswordSpec);
+            joinPasswordSpec.Next = () => { CloseKeyboard(); activeField = ""; joinHighlight = true; };
+        }
+        joinIdSpec.Masked = joinPasswordSpec.Masked = () => Program.Options.StreamerMode;
+        return password ? joinPasswordSpec : joinIdSpec;
+    }
+
+    // Saved consoles. The Join page lists them beside the two code boxes; choosing one joins at once.
+    const int FavoriteRowsShown = 5;
+    int favoriteScroll;
+
+    void SaveFavorite(string name)
+    {
+        var list = Program.Options.Favorites;
+        name = name.Trim();
+        if (name.Length == 0) name = id;
+        var existing = list.Find(f => f.Id == id);
+        if (existing is null) list.Add(new FavoriteConsole { Name = name, Id = id, Password = password });
+        else { existing.Name = name; existing.Password = password; }
+    }
+
+    // The Join page: the Session ID and Password with Join on the left, the saved consoles on the right.
+    void JoinPage()
+    {
+        const float panelX = 147, panelWidth = 986, padding = 20, columnGap = 24, fieldHeight = 60, buttonHeight = 66, saveHeight = 52;
+        float leftWidth = 430, rightX = panelX + padding + leftWidth + columnGap, rightWidth = panelX + panelWidth - padding - rightX;
+        float codeWidth = (leftWidth - 16) / 2;
+        var help = Wrap("Enter the Session ID and Password shown on the Switch's Host screen.", 26, leftWidth);
+        float titleHeight = Measure("Ag", 56, true).Y, helpLine = Measure("Ag", 26).Y, labelHeight = Measure("Ag", 28, true).Y;
+        float height = padding + titleHeight + 8 + help.Count * helpLine + 24 + labelHeight + 8 + fieldHeight + 24 + buttonHeight + 14 + saveHeight + padding;
+        height = Math.Max(height, 420);
+        float top = (720 - height) / 2;
+        joinPanelBottom = top + height;
+        draw.AddRectFilled(At(panelX, top), At(panelX + panelWidth, top + height), JoinPanelFill, 28 * scale);
+        draw.AddRect(At(panelX, top), At(panelX + panelWidth, top + height), FieldBorder, 28 * scale, ImDrawFlags.RoundCornersAll, 1 * scale);
+        float leftX = panelX + padding, y = top + padding;
+        CenterText("Join A Switch", leftX, y, leftWidth, 56, true);
+        y += titleHeight + 8;
+        foreach (string line in help) { CenterText(line, leftX, y, leftWidth, 26, false, TextSubtle); y += helpLine; }
+        y += 24;
+        // The page opens on the first box that is not filled in yet (typing starts at once), or on Join when both are.
+        bool idDone = id.Length == 5, passwordDone = password.Length == 5, complete = idDone && passwordDone;
+        if (lastJoinFrame != drawFrame - 1)
+        {
+            activeField = ""; joinHighlight = false; focusPending = true;
+            if (!idDone) GoTo(JoinSpec(false));
+            else if (!passwordDone) GoTo(JoinSpec(true));
+            else joinHighlight = true;
+        }
+        lastJoinFrame = drawFrame;
+        Field("Session ID", JoinSpec(false), leftX, y, codeWidth, !idDone);
+        Field("Password", JoinSpec(true), leftX + codeWidth + 16, y, codeWidth, idDone && !passwordDone);
+        y += labelHeight + 8 + fieldHeight + 24;
+        bool highlighted = joinHighlight && complete && activeField.Length == 0;
+        bool enter = highlighted && (ImGui.IsKeyPressed(ImGuiKey.Enter, false) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter, false));
+        bool join = Button("Join", leftX, y, leftWidth, buttonHeight, 32, true, primary: complete, enabled: complete, radius: buttonHeight / 2, highlight: highlighted, showFocus: activeField.Length == 0) || enter;
+        y += buttonHeight + 14;
+        if (Button("Save as favorite", leftX, y, leftWidth, saveHeight, 26, enabled: complete, radius: saveHeight / 2))
+        {
+            id = id.Trim().ToUpperInvariant(); password = password.Trim().ToUpperInvariant();
+            var known = Program.Options.Favorites.Find(f => f.Id == id);
+            editLabel = "Favorite name"; editValue = known?.Name ?? ""; (editKind, editMax, editPlaceholder) = EditKeyboard("Favorite name");
+            applyEdit = SaveFavorite; openEditPopup = true;
+        }
+
+        // The favorites column.
+        var favorites = Program.Options.Favorites;
+        CenterText(favorites.Count > FavoriteRowsShown ? "FAVORITES (" + favorites.Count + ")" : "FAVORITES", rightX, top + padding, rightWidth, 28, true, TextMuted);
+        float listTop = top + padding + labelHeight + 12, rowHeight = (height - 2 * padding - labelHeight - 12 - 4 * 8) / FavoriteRowsShown;
+        if (favorites.Count == 0)
+        {
+            float emptyY = listTop + 20;
+            foreach (string line in Wrap("No favorites yet. Fill in a Session ID and Password, then choose Save as favorite.", 26, rightWidth - 24)) { CenterText(line, rightX, emptyY, rightWidth, 26, false, TextMuted); emptyY += helpLine; }
+        }
+        favoriteScroll = Math.Clamp(favoriteScroll, 0, Math.Max(0, favorites.Count - FavoriteRowsShown));
+        var mouse = ImGui.GetIO().MousePos;
+        if (favorites.Count > FavoriteRowsShown && mouse.X >= At(rightX, 0).X && mouse.X <= At(rightX + rightWidth, 0).X)
+            favoriteScroll = Math.Clamp(favoriteScroll - Math.Sign(ImGui.GetIO().MouseWheel), 0, favorites.Count - FavoriteRowsShown);
+        const float deleteWidth = 52;
+        int pick = -1, remove = -1, scrollTo = -1;
+        for (int row = 0; row < FavoriteRowsShown && favoriteScroll + row < favorites.Count; row++)
+        {
+            int index = favoriteScroll + row;
+            var favorite = favorites[index];
+            float rowY = listTop + row * (rowHeight + 8), nameWidth = rightWidth - deleteWidth - 8;
+            string code = Program.Options.StreamerMode ? new string('•', favorite.Id.Length) : favorite.Id;
+            string label = favorite.Name == favorite.Id ? code : favorite.Name + "  ·  " + code;
+            ImGui.PushID(index);
+            if (Button(label, rightX, rowY, nameWidth, rowHeight, FitSize(label, 26, nameWidth - 24), radius: 20, enabled: true)) pick = index;
+            // A controller or the arrow keys reach the rows that are scrolled out of view one step at a time.
+            if (ImGui.IsItemFocused())
+            {
+                if (row == FavoriteRowsShown - 1 && ImGui.IsKeyPressed(ImGuiKey.DownArrow)) scrollTo = Math.Min(favorites.Count - FavoriteRowsShown, favoriteScroll + 1);
+                if (row == 0 && ImGui.IsKeyPressed(ImGuiKey.UpArrow)) scrollTo = Math.Max(0, favoriteScroll - 1);
+            }
+            if (Button("×", rightX + nameWidth + 8, rowY, deleteWidth, rowHeight, 30, radius: 20)) remove = index;
+            ImGui.PopID();
+        }
+        if (scrollTo >= 0) favoriteScroll = scrollTo;
+        if (remove >= 0) { favorites.RemoveAt(remove); SaveSettings(); }
+        if (pick >= 0) { id = favorites[pick].Id; password = favorites[pick].Password; join = true; }
+        if (openEditPopup) { openEditPopup = false; ImGui.OpenPopup("Edit setting"); editKeyboardPending = true; }
+        if (join) Join();
+    }
+
+    // What each settings text box accepts, how long it can be, and what an empty box means.
+    static (KbKind Kind, int Max, string Placeholder) EditKeyboard(string name) => name switch
+    {
+        "Nickname" => (KbKind.Text, ViewerName.MaxChars, "Empty uses this computer's name"),
+        "Server" => (KbKind.Address, 64, "IP or name, optional :port (default 7921)"),
+        "Favorite name" => (KbKind.Text, 24, "A name, for example Living room"),
+        "Trusted browser certificate PFX" => (KbKind.Path, 260, "Full path of a .pfx file"),
+        "Hardware decoder" => (KbKind.Address, 64, "Automatic"),
+        _ => (KbKind.Number, 5, ""),
+    };
+
     void Join()
     {
         try
@@ -302,6 +451,11 @@ internal sealed partial class DesktopView : View
     }
     void Poll()
     {
+        if (recorder?.Failure is { } recordingFailure)
+        {
+            StopRecording();
+            Notify("Recording stopped", "It could not be written: " + recordingFailure, Bad, 8, sidebar: true);
+        }
         if (player is not null && !usbSession && punch is not null) status = punch.Route;
         if (connecting?.IsCompleted == true)
         {
@@ -314,6 +468,7 @@ internal sealed partial class DesktopView : View
                 int current = generation;
                 void Failed(string text) => Owner.PostAction(() =>
                 {
+                    Program.LogError("session", text);
                     if (generation != current || player is null) return;
                     bool wasUsb = usbSession;
                     Disconnect();
@@ -329,7 +484,7 @@ internal sealed partial class DesktopView : View
                         Notify("Connection ended", fd.Length > 0 ? fd : ft, Bad, 8);
                     }
                 });
-                manager.OnFatalError += ex => Failed("The connection ended. " + ex.Message);
+                manager.OnFatalError += ex => { Program.LogError("session", ex); Failed("The connection ended. " + ex.Message); };
                 if (usbSession)
                 {
                     // StreamManager reports a failed USB read before calling Source.Flush(),
@@ -396,7 +551,17 @@ internal sealed partial class DesktopView : View
                 }
                 if (usbSession && bridgeStarting is null) StartBrowser(manager);
             }
-            catch (Exception ex) { Disconnect(); error = ex is OperationCanceledException ? "Connection cancelled or timed out." : ex.Message; }
+            catch (Exception ex)
+            {
+                // the reason with its cause, once per distinct reason a minute: a USB attempt is repeated every few seconds
+                string reason = ex.GetBaseException().Message;
+                if (ex is not OperationCanceledException && (reason != loggedConnectFailure || Environment.TickCount64 - loggedConnectFailureAt > 60000))
+                {
+                    loggedConnectFailure = reason; loggedConnectFailureAt = Environment.TickCount64;
+                    Program.LogError("connect", (usbSession ? "USB: " : "network: ") + ex);
+                }
+                Disconnect(); error = ex is OperationCanceledException ? "Connection cancelled or timed out." : ex.Message;
+            }
         }
         if (bridgeStarting?.IsCompleted == true)
         {
@@ -552,19 +717,42 @@ internal sealed partial class DesktopView : View
             draw.PrimWriteIdx((ushort)(centerIndex + 1 + (i + 1) % count));
         }
     }
-    bool Button(string label, float x, float y, float width, float height, float fontSize = 32, bool blue = false, bool primary = false)
+    // One highlight at a time: while a keyboard or controller moves the focus only the focused item is highlighted; while the mouse is
+    // in use only the hovered one is.
+    // With a controller the focused item is shown from the start, before any stick or D-pad movement.
+    bool FocusRingOn => ImGui.GetIO().NavVisible || padMode;
+    bool Highlighted(bool hovered, bool focused) => FocusRingOn ? focused : hovered;
+
+    // A new page has no focused item (the one that was focused is gone): the page's first item asks for the focus once, so a controller
+    // sees it at once. Items call this just before they are drawn.
+    bool focusPending;
+    Page shownPage = Page.Home;
+    void TakeFocusIfPending(bool wanted)
+    {
+        if (!wanted || !focusPending) return;
+        focusPending = false;
+        ImGui.SetKeyboardFocusHere();
+    }
+
+    // ImGui only acts on A after the first D-pad press, so A on the item that is already shown as focused is handled here.
+    bool PadPressed(bool focused) =>
+        focused && padMode && !ImGui.GetIO().NavVisible && (ImGui.IsKeyPressed(ImGuiKey.Space, false) || ImGui.IsKeyPressed(ImGuiKey.Enter, false));
+
+    bool Button(string label, float x, float y, float width, float height, float fontSize = 32, bool blue = false, bool primary = false, bool enabled = true, float radius = 24, bool highlight = false, bool showFocus = true)
     {
         ImGui.SetCursorScreenPos(At(x, y));
-        bool pressed = ImGui.InvisibleButton(label, new Vector2(width, height) * scale);
+        TakeFocusIfPending(primary && enabled);
+        bool pressed = (ImGui.InvisibleButton(label, new Vector2(width, height) * scale) || PadPressed(ImGui.IsItemFocused())) && enabled;
         bool hovered = ImGui.IsItemHovered();
         if (primary) ImGui.SetItemDefaultFocus();   // the page's primary control starts focused
-        if (ImGui.IsItemFocused()) draw.AddRect(At(x - 3, y - 3), At(x + width + 3, y + height + 3), Color(.42f, .76f, 1), 27 * scale, ImDrawFlags.RoundCornersAll, 3 * scale);
-        draw.AddRectFilled(At(x, y), At(x + width, y + height), blue ? Color(.12f, hovered ? .49f : .39f, .91f) : Color(.17f, .21f, hovered ? .36f : .30f), 24 * scale);
+        if (ImGui.IsItemFocused() && FocusRingOn && showFocus || highlight) draw.AddRect(At(x - 3, y - 3), At(x + width + 3, y + height + 3), Color(.42f, .76f, 1), (radius + 3) * scale, ImDrawFlags.RoundCornersAll, 3 * scale);
+        hovered &= enabled && !FocusRingOn;
+        draw.AddRectFilled(At(x, y), At(x + width, y + height), !enabled ? Color(.12f, .20f, .38f, .55f) : blue ? Color(.12f, hovered ? .49f : .39f, .91f) : Color(.17f, .21f, hovered ? .36f : .30f), radius * scale);
         var font = Owner.DesktopBold;
         ImGui.PushFont(font);
         var measure = ImGui.CalcTextSize(label) * (fontSize * scale / ImGui.GetFontSize());
         ImGui.PopFont();
-        draw.AddText(font, fontSize * scale, At(x + width / 2, y + height / 2) - measure / 2, White, label);
+        draw.AddText(font, fontSize * scale, At(x + width / 2, y + height / 2) - measure / 2, enabled ? White : Color(1, 1, 1, .45f), label);
         return pressed;
     }
     public override void Draw()
@@ -572,8 +760,12 @@ internal sealed partial class DesktopView : View
         Poll();
         drawFrame++;
         // Full screen is full screen: no interface until it is asked for (H, or the Guide button in app mode); leaving it brings the interface back.
+        if (!Program.Options.UncapStreaming && (player is not null) != streamPaced) { streamPaced = player is not null; Owner.SetRenderPace(streamPaced ? StreamPace : MenuPace); }
         if (player is not null && Program.SdlCtx.IsFullscreen != wasFullscreen) { wasFullscreen = Program.SdlCtx.IsFullscreen; hideText = wasFullscreen; }
         var size = ImGui.GetIO().DisplaySize;
+        ImGui.GetStyle().Colors[(int)ImGuiCol.ModalWindowDimBg] = Vector4.Zero;   // pop-ups that dim the page draw their own scrim
+        UpdatePadMode();
+        if (shownPage != page) { shownPage = page; focusPending = true; }
         scale = Math.Min(size.X / 1280, size.Y / 720);
         origin = (size - new Vector2(1280, 720) * scale) / 2;
         ImGui.SetNextWindowPos(Vector2.Zero); ImGui.SetNextWindowSize(size);
@@ -583,6 +775,8 @@ internal sealed partial class DesktopView : View
         ImGui.PopStyleVar();
         ImGui.PopStyleColor(); draw = ImGui.GetWindowDrawList();
         PollFolderPick();
+        RememberVolume();
+        SyncUsbBitrate();
         if (player is not null)
         {
             if (controller is not null)
@@ -618,14 +812,15 @@ internal sealed partial class DesktopView : View
             if (connecting is not null)
             {
                 if (!usbSession) CenterText(status, 0, 305, 1280, 38, true);   // opening the USB Switch is announced by its notice instead
-                if (Button("Cancel", 470, 435, 340, 66)) UserDisconnect();
+                if (Button("Cancel", 470, 435, 340, 66, primary: true)) UserDisconnect();
             }
             else if (page == Page.Home)
             {
                 ImGui.SetCursorScreenPos(At(280, 210));
-                bool pressed = ImGui.InvisibleButton("Connect card", new Vector2(340, 350) * scale);
+                TakeFocusIfPending(true);
+                bool pressed = ImGui.InvisibleButton("Connect card", new Vector2(340, 350) * scale) || PadPressed(ImGui.IsItemFocused());
                 ImGui.SetItemDefaultFocus();
-                bool selected = ImGui.IsItemHovered() || ImGui.IsItemFocused();
+                bool selected = Highlighted(ImGui.IsItemHovered(), ImGui.IsItemFocused());
                 CardGradient(280, false);
                 draw.AddRect(At(280, 210), At(620, 560), selected ? Color(.42f, .76f, 1) : Color(.72f, .84f, 1, .47f), 28 * scale, ImDrawFlags.RoundCornersAll, selected ? 3 * scale : 2 * scale);
                 float lineHeight = Measure("Connect To", 74, true).Y;
@@ -636,8 +831,8 @@ internal sealed partial class DesktopView : View
                 if (pressed) { page = Page.Join; error = ""; }
                 // Second card: open the USB Switch by hand (automatic opening may be off, or the user ended the connection).
                 ImGui.SetCursorScreenPos(At(660, 210));
-                bool usbPressed = ImGui.InvisibleButton("USB card", new Vector2(340, 350) * scale);
-                bool usbSelected = ImGui.IsItemHovered() || ImGui.IsItemFocused();
+                bool usbPressed = ImGui.InvisibleButton("USB card", new Vector2(340, 350) * scale) || PadPressed(ImGui.IsItemFocused());
+                bool usbSelected = Highlighted(ImGui.IsItemHovered(), ImGui.IsItemFocused());
                 CardGradient(660, true);
                 draw.AddRect(At(660, 210), At(1000, 560), usbSelected ? Color(.42f, .76f, 1) : Color(.72f, .84f, 1, .47f), 28 * scale, ImDrawFlags.RoundCornersAll, usbSelected ? 3 * scale : 2 * scale);
                 Icon(draw, "plug", At(830, groupTop + 34), 66 * scale, White);
@@ -645,24 +840,21 @@ internal sealed partial class DesktopView : View
                 CenterText("USB", 660, groupTop + 94 + lineHeight, 340, 74, true);
                 if (usbPressed) OpenUsbByHand();
             }
-            else if (page == Page.Join)
-            {
-                draw.AddRectFilled(At(147, 175), At(1133, 552), Color(.14f, .18f, .29f), 28 * scale);
-                CenterText("Connect To A Switch", 147, 190, 986, 59.8f, true);
-                CenterText("Enter the details shown on the Switch's Host screen", 147, 262, 986, 28, false, Muted);
-                Field("Session ID", ref id, 187, 316, 421, max: 6);
-                Field("Password", ref password, 650, 316, 443, false, 6);
-                if (Button("Join", 187, 454, 906, 66, 38, true, primary: true)) Join();
-            }
+            else if (page == Page.Join) JoinPage();
             else Settings();
             if (!onSettings)
             {
-                if (Button(page == Page.Home ? "Settings" : "Back", 71, 650, 180, 48, 30)) { page = page == Page.Home ? Page.Settings : Page.Home; error = ""; }
+                if (Button(page == Page.Home ? "Settings" : "Back", 71, 650, 180, 48, 30)) { page = page == Page.Home ? Page.Settings : Page.Home; error = ""; activeField = ""; joinHighlight = false; }
                 // Mirrors the Settings button: same margin from the right edge, same vertical centre.
-                Text(status, 1209 - Measure(status, 24).X, 674 - Measure(status, 24).Y / 2, 24, false, Muted);
+                float statusFont = FitSize(status, 24, 900);
+                float statusLeft = 1209 - Measure(status, statusFont).X;
+                Text(status, statusLeft, 674 - Measure(status, statusFont).Y / 2, statusFont, false, Muted);
                 // Errors are centred cards in the pop-up style (one at a time): the USB error on the first page, a join error on the Join page.
                 string shown = page == Page.Home ? (usbError.Length > 0 ? usbError : error) : (error.Length > 0 ? error : usbError);
-                if (shown.Length > 0) ErrorCard(shown, 640, page == Page.Home ? 646 : 574);
+                // Announcements scroll between the Settings button and the status, on the first page only (an error card covers that row).
+                if (page == Page.Home && connecting is null && shown.Length == 0)
+                    Banner(At(251 + 28, 0).X, At(statusLeft - 28, 0).X, At(0, 674).Y, 22 * scale);
+                if (shown.Length > 0) ErrorCard(shown, 640, page == Page.Home ? 646 : joinPanelBottom + 22);
             }
             u = Math.Clamp(scale, .72f, 1.6f);
             DrawToasts(size, 88 * scale);   // pop-ups (USB events, link copied, folder saved) sit below the title group
@@ -681,6 +873,7 @@ internal sealed partial class DesktopView : View
             (float x, float y) = rotation switch { 1 => (ny, 1 - nx), 2 => (1 - nx, 1 - ny), 3 => (1 - ny, nx), _ => (nx, ny) };
             controller.Touch(pressed, (ushort)Math.Clamp((int)(x * 1280), 0, 1279), (ushort)Math.Clamp((int)(y * 720), 0, 719));
         }
+        DrawHoverHint();
         ImGui.End();
     }
     // Once per start, outside a stream: tells the user a newer release is on GitHub.
@@ -803,6 +996,55 @@ internal sealed partial class DesktopView : View
                 break;
         }
     }
+    // The volume set in a stream becomes the one streams start at, kept across restarts. It is saved once it has stayed the
+    // same for a second, so a slider drag writes the settings file once.
+    int volumeSeen = -1;
+    double volumeSeenAt;
+    void RememberVolume()
+    {
+        if (player?.Manager.AudioTarget is not { } audio) return;
+        int volume = (int)MathF.Round(audio.Volume * 100);
+        double now = ImGui.GetTime();
+        if (volume != volumeSeen) { volumeSeen = volume; volumeSeenAt = now; return; }
+        if (volume != Program.Options.DefaultVolume && now - volumeSeenAt >= 1)
+        {
+            Program.Options.DefaultVolume = volume;
+            SaveSettings();
+        }
+    }
+    // The USB bitrate choice goes to the console once the stream shows pictures (the console reads control frames from then
+    // on) and again whenever it changes, at most four times a second while the slider is dragged.
+    int usbBitrateSent = -1;
+    double usbBitrateSentAt;
+    object? usbBitrateSession;   // the source the choice and the report request went to; a new attachment starts at Auto again
+    void SyncUsbBitrate()
+    {
+        if (usbSource is not { SupportsVideoBitrate: true } source || player?.HasDecodedFrame != true) { if (usbSource is null) usbBitrateSent = -1; return; }
+        if (!ReferenceEquals(usbBitrateSession, source))
+        {
+            usbBitrateSession = source; usbBitrateSent = -1;
+            _ = source.RequestRateReports().ContinueWith(t => Program.LogError("usb", "bitrate reports not requested: " + t.Exception?.GetBaseException().Message), TaskContinuationOptions.OnlyOnFaulted);
+        }
+        int wanted = Program.Options.UsbBitrateKbps;
+        double now = ImGui.GetTime();
+        if (wanted == usbBitrateSent || now - usbBitrateSentAt < .25) return;
+        usbBitrateSent = wanted; usbBitrateSentAt = now;
+        _ = source.SendVideoBitrate((uint)Math.Max(0, wanted)).ContinueWith(t => Program.LogError("usb", "bitrate not sent: " + t.Exception?.GetBaseException().Message), TaskContinuationOptions.OnlyOnFaulted);
+    }
+    // The bitrate as words for the slider and Stream info: "Auto (18 Mb/s now)", "Auto" before the console reports, "25 Mb/s".
+    string UsbBitrateText(bool withNow)
+    {
+        int kbps = Program.Options.UsbBitrateKbps;
+        if (kbps > 0) return $"{kbps / 1000} Mb/s";
+        uint reported = usbSource is { SupportsRateReport: true } s && s.ReportedAuto ? s.ReportedBps : 0;
+        return reported == 0 ? "Auto" : withNow ? $"Auto ({reported / 1000000.0:F0} Mb/s now)" : $"Auto {reported / 1000000.0:F0}";
+    }
+    // from Settings: also the running stream, which RememberVolume would otherwise copy back
+    void SetVolume(int volume)
+    {
+        Program.Options.DefaultVolume = volume;
+        if (player?.Manager.AudioTarget is { } audio) audio.Volume = volume / 100f;
+    }
     void SaveSettings()
     {
         Program.Options.LastRelayServer = server;
@@ -816,8 +1058,8 @@ internal sealed partial class DesktopView : View
         var items = new List<Item>();
         Item Toggle(string icon, string name, string desc, Func<bool> get, Action<bool> set) => new(icon, name, desc, get, set);
         Item Edit(string icon, string name, string desc, string? value, Action<string> apply) => new(icon, name, desc, null, null,
-            string.IsNullOrEmpty(value) ? "Not set" : value.Length > 18 ? value[..15] + "..." : value,
-            () => { editLabel = name; editValue = value ?? ""; applyEdit = apply; openEditPopup = true; });
+            string.IsNullOrEmpty(value) ? "Not set" : value,
+            () => { editLabel = name; editValue = value ?? ""; applyEdit = apply; (editKind, editMax, editPlaceholder) = EditKeyboard(name); openEditPopup = true; });
         Item EnumRow<T>(string icon, string name, string desc, Func<T> get, Action<T> set, Func<T, string>? label = null) where T : struct, Enum => new(icon, name, desc, null, null, label?.Invoke(get()) ?? get().ToString(),
             () => { var values = Enum.GetValues<T>(); set(values[(Array.IndexOf(values, get()) + 1) % values.Length]); },
             Step: direction => { var values = Enum.GetValues<T>(); set(values[(Array.IndexOf(values, get()) + direction + values.Length) % values.Length]); });
@@ -833,10 +1075,13 @@ internal sealed partial class DesktopView : View
             case 0: // General
                 items.Add(Toggle("ring", "Hide console serials from GUI", "Replaces each Switch's serial number with a placeholder wherever the app would show it, such as in device lists and stream information. Turn it on before sharing screenshots or recordings so your console's serial number stays private.", () => opt.HideSerials, value => opt.HideSerials = value));
                 items.Add(Toggle("ring", "Streamer mode", "Keeps private details off the screen while you stream or record. The session ID, addresses and links on the stream screen turn into dots, and the ID and password fields are masked as you type. You can also switch it on and off during a stream with the Streamer button in the side panel.", () => opt.StreamerMode, value => opt.StreamerMode = value));
-                items.Add(new("doc", "Screenshots folder", "The folder where screenshots are saved, as PNG pictures named NxRemotePlay_date_time.png. Click to choose a different folder. It is not used while Copy screenshots to clipboard is on.", Value: ShortPath(opt.ScreenshotsPath),
+                items.Add(Edit("ring", "Nickname", "The name this computer shows to a host you join, so the host can tell who is who and remove a viewer. Up to " + ViewerName.MaxChars + " characters; leave it empty to use this computer's own name. A host updated to show names displays it from the next time you connect.", ViewerName.Local(),
+                    value => opt.ViewerNickname = ViewerName.Clean(value)));
+                items.Add(new("doc", "Screenshots folder", "The folder where screenshots are saved, as PNG pictures named NxRemotePlay_date_time.png. Click to choose a different folder. It is not used while Copy screenshots to clipboard is on.", Value: PathLabel(opt.ScreenshotsPath),
                     Activate: () => PickFolder("Choose the folder for screenshots", opt.ScreenshotsPath, path => opt.ScreenshotsPath = path)));
-                items.Add(new("doc", "Recordings folder", "The folder where recordings are saved, as MP4 videos named NxRemotePlay_date_time.mp4. Click to choose a different folder. Pick a drive with plenty of free space, because video files grow quickly.", Value: ShortPath(opt.RecordingsPath),
+                items.Add(new("doc", "Recordings folder", "The folder where recordings are saved, as MP4 videos named NxRemotePlay_date_time.mp4. Click to choose a different folder. Pick a drive with plenty of free space, because video files grow quickly.", Value: PathLabel(opt.RecordingsPath),
                     Activate: () => PickFolder("Choose the folder for video recordings", opt.RecordingsPath, path => opt.RecordingsPath = path)));
+                items.Add(Toggle("doc", "Record the stream as received", "Off: a recording is the picture as you see it, with upscaling, made by your graphics card's video encoder. On: a recording is the video exactly as the console sent it, without upscaling; it costs almost nothing and is the one to send when reporting a picture problem. The interface is never part of a recording.", () => opt.RecordReceivedStream, value => opt.RecordReceivedStream = value));
                 items.Add(Toggle("doc", "Copy screenshots to clipboard", "When on, taking a screenshot copies the picture to the Windows clipboard so you can paste it straight into a chat or an editor, instead of saving a file. Hold Shift while taking a screenshot to do the opposite for that one shot.", () => opt.Windows_ScreenToClip, value => opt.Windows_ScreenToClip = value));
                 items.Add(new("ring", "Check for updates", "Asks GitHub whether a newer NX-Remote-Play release is out, the same check the app makes each time it starts. Click to check again. Version " + UpdateCheck.Version + " is running. The check only reads the public release list; github.com sees this computer's network address.", Value: UpdateCheck.StatusText, Activate: UpdateCheck.Start));
                 items.Add(new("ext", "Releases page", "Opens the NX-Remote-Play releases page on GitHub in your web browser, where every version can be downloaded.", Value: UpdateCheck.ReleasesPageLabel, Activate: () => SystemUtil.OpenURL(UpdateCheck.ReleasesPage), External: true));
@@ -846,7 +1091,7 @@ internal sealed partial class DesktopView : View
                 {
                     opt.UseDefaultServer = value;
                     server = NxRemotePlay.Client.Core.ServerAddress.Effective(opt);
-                    if (!value && string.IsNullOrWhiteSpace(opt.CustomServer)) { editLabel = "Server (IP or name, optional :port)"; editValue = ""; applyEdit = ApplyCustomServer; openEditPopup = true; }
+                    if (!value && string.IsNullOrWhiteSpace(opt.CustomServer)) { editLabel = "Server"; editValue = ""; applyEdit = ApplyCustomServer; (editKind, editMax, editPlaceholder) = EditKeyboard("Server"); openEditPopup = true; }
                 }));
                 items.Add(Edit("globe", "Server", "The address of your own NX-Remote-Play server: an IP address or a name, with an optional :port (7921 if you leave it out). It is only used while Use default server is off. Shows Not set until you enter one.", opt.CustomServer, ApplyCustomServer));
                 items.Add(Toggle("plug", "Automatically open USB Switch", "When on, the app looks for a Switch connected by USB and opens it for you as soon as the app starts or the cable is plugged in, with no clicking needed. Turn it off if you would rather choose when to connect.", () => autoUsb, value =>
@@ -855,23 +1100,36 @@ internal sealed partial class DesktopView : View
                     if (value) { usbUnavailable = false; driverTried = false; usbError = ""; nextScan = 0; }
                 }));
                 items.Add(EnumRow("plug", "USB streaming mode", "What the Switch sends over USB. Both means picture and sound, Video means picture only, Audio means sound only. Click to change. Both is right for nearly everyone. Web browsers that watch through this app receive only what is sent. Applies the next time you connect.", () => opt.Streaming.Kind, value => opt.Streaming.Kind = value));
+                items.Add(Toggle("plug", "1080p picture over USB", "On (the default): while this app streams a Switch over USB, games draw their full 1080p picture at docked clocks. A regular or OLED Switch switches to its standard docked mode: as in a TV dock, its own screen turns off and Joy-Cons attached to it stop working (use wireless controllers or the PC). A Switch Lite keeps its screen on and its controls working. The console goes back to handheld 3 seconds after you disconnect. Off: the console stays in handheld mode (720p, less battery). Changing it reconnects a USB Switch at once.", () => opt.Streaming.UsbDockedPicture, value =>
+                {
+                    opt.Streaming.UsbDockedPicture = value;
+                    ReconnectUsb(value ? "1080p picture over USB: on" : "1080p picture over USB: off");
+                }));
                 items.Add(Toggle("window", "Turn off console backlight during streaming", "Switches the console's own screen off while this app is streaming it, then back on when you disconnect. Handy when you only watch on the PC. It is experimental: if the screen stays dark after something goes wrong, lock and unlock the console (press its power button) to bring it back. Applies the next time you connect.", () => opt.Streaming.TurnOffConsoleScreen, value => opt.Streaming.TurnOffConsoleScreen = value));
                 break;
             case 2: // Playback & Controls
+                items.Add(Toggle("window", "Smooth playback (USB)", "On (the default): pictures from a Switch on USB are shown at an even pace, the way the Android app does it. Games that hand over their frames unevenly (Tears of the Kingdom, for example) look smoother, at the cost of up to 80 ms more delay; the app uses only as much as the stream needs. Off: every picture is shown the moment it arrives (the lowest delay, but uneven frames show as stutter). Applies at once.", () => opt.SmoothPlayback, value => opt.SmoothPlayback = value));
                 items.Add(EnumRow("window", "Scale mode (restart)", "How the picture is stretched to fit the window. Linear (default) is smooth. Nearest keeps hard pixel edges and takes the least effort. Best asks Windows for the highest quality it can give. Click to change. Takes effect after you restart the app.", () => opt.RendererScale, value => opt.RendererScale = value));
-                items.Add(EnumRow("window", "Picture upscaling (restart)", "Makes the picture look sharper when the window is bigger than the Switch's 1280x720. Off (default) is the normal smooth stretch. Fsr uses AMD FidelityFX Super Resolution 1 on your graphics card: it rebuilds edges instead of just blurring them bigger, then sharpens them (best quality). Cubic is a lighter filter for weak graphics cards. Nothing changes on the Switch. It needs the OpenGL graphics mode, so the app switches to it when this is on. If the picture or the menus look wrong, set it back to Off. Takes effect after you restart the app.", () => opt.Upscale, value => opt.Upscale = value));
-                items.Add(Stepper(Edit("window", "Upscaling sharpness", "How strong the final sharpening is, from 0 to 100. 75 is a good start (AMD's own default); higher looks crisper but can show outlines around bright text, 0 is the softest. Used by Fsr and Cubic. Click to type a number. Takes effect after you restart the app.", opt.UpscaleStrength.ToString(), value =>
+                items.Add(new("window", "Picture upscaling (restart to turn on or off)", "Makes the picture look sharper when the window is bigger than the Switch's 1280x720, using your graphics card. Off (default) is the normal smooth stretch. Auto picks the best method your card can run. You can also pick one yourself, from Smooth (the lightest) through Sharpen, Cartoon and anime and NVIDIA RTX Video up to the AI choices (the strongest); methods your card cannot run are skipped. The stream's upscaling menu has the levels, output resolution and extra frames. If the card cannot keep up, the app steps down to a lighter method by itself. Nothing changes on the Switch. It needs the OpenGL graphics mode, so the app switches to it when this is on: if the picture or the menus look wrong, set it back to Off. Turning it on or off takes effect after you restart the app; changing method does not. " + Upscaling.UpscaleEngine.Describe(), null, null, Upscaling.UpscaleEngine.Label(opt.UpscaleMethod),
+                    () => opt.UpscaleMethod = Upscaling.UpscaleEngine.Cycle(opt.UpscaleMethod, 1),
+                    Step: direction => opt.UpscaleMethod = Upscaling.UpscaleEngine.Cycle(opt.UpscaleMethod, direction)));
+                items.Add(Stepper(Edit("window", "Upscaling sharpness", "How strong the final sharpening is, from 0 to 100. 75 is a good start (AMD's own default); higher looks crisper but can show outlines around bright text, 0 is the softest. Used by every upscaling method. Click to type a number.", opt.UpscaleStrength.ToString(), value =>
                 {
                     if (!int.TryParse(value.Trim(), out int strength) || strength is < 0 or > 100) throw new ArgumentException("Enter a number from 0 to 100.");
                     opt.UpscaleStrength = strength;
                 }), direction => opt.UpscaleStrength = Math.Clamp(opt.UpscaleStrength + direction * 5, 0, 100)));
+                items.Add(Stepper(Edit("window", "Noise reduction before upscaling", "Smooths the flicker and block shimmer that video compression leaves in still areas, by comparing each picture with the one before it (motion-aware, so moving parts are not smeared). From 0 (off, the default) to 100. It adds a little graphics-card work, and the app switches it off by itself if the card cannot keep up. Used only when Picture upscaling is on. Click to type a number.", opt.UpscaleDenoise.ToString(), value =>
+                {
+                    if (!int.TryParse(value.Trim(), out int strength) || strength is < 0 or > 100) throw new ArgumentException("Enter a number from 0 to 100.");
+                    opt.UpscaleDenoise = strength;
+                }), direction => opt.UpscaleDenoise = Math.Clamp(opt.UpscaleDenoise + direction * 5, 0, 100)));
                 items.Add(EnumRow("ring", "Audio player mode", "How the app plays the Switch's sound. Auto (default) chooses for you and, on Windows, behaves like Default, which keeps sound lined up with the picture. Compatible uses a simpler player: try it if you hear crackling or gaps, or get no sound. Applies the next time you connect.", () => opt.AudioPlayerMode, value => opt.AudioPlayerMode = value));
-                items.Add(Stepper(Edit("ring", "Default audio volume", "The volume, from 0 to 100, that every new stream starts at. You can still change it during a stream with the Up and Down arrow keys or the volume slider in the menu. Click to type a number.", opt.DefaultVolume.ToString(), value =>
+                items.Add(Stepper(Edit("ring", "Audio volume", "The volume, from 0 to 100, that streams start at (40 at first). The app remembers the last volume you set, here or during a stream with the Up and Down arrow keys or the volume slider in the menu, also after a restart. Click to type a number.", opt.DefaultVolume.ToString(), value =>
                 {
                     if (!int.TryParse(value.Trim(), out int volume) || volume is < 0 or > 100) throw new ArgumentException("Enter a number from 0 to 100.");
-                    opt.DefaultVolume = volume;
-                }), direction => opt.DefaultVolume = Math.Clamp(opt.DefaultVolume + direction * 5, 0, 100)));
-                items.Add(Toggle("chip", "Show FPS over the picture", "Shows how many video frames per second the app is really receiving, in a corner of the picture, even in full screen or with the interface hidden. A steady number matching the Switch's frame rate (30 or 60) means a smooth stream. Low or jumping numbers point to a network, USB or console problem.", () => opt.ShowFpsOverlay, value => opt.ShowFpsOverlay = value));
+                    SetVolume(volume);
+                }), direction => SetVolume(Math.Clamp(opt.DefaultVolume + direction * 5, 0, 100))));
+                items.Add(Toggle("chip", "Show FPS over the picture", "Shows how many pictures per second the app is really putting on screen, in a corner of the picture, even in full screen or with the interface hidden. A steady number matching the Switch's frame rate (30 or 60) means a smooth stream. Low or jumping numbers point to a network, USB or console problem, or to an upscaling method this computer cannot keep up with. Stream info also shows the rate arriving from the console.", () => opt.ShowFpsOverlay, value => opt.ShowFpsOverlay = value));
                 {
                     items.Add(Toggle("video", "Virtual camera (OBS, Discord, Zoom)", "Shows the game picture as a camera named NX Remote Play Camera that other programs can pick, such as OBS, Discord, Zoom or Chrome. It is only the picture: not this window, its buttons, or the dots of streamer mode. Install the camera once with the next row (that also turns this on). Nothing is converted unless a program is using the camera, and the camera shows a dark picture while no stream is running. The app writes what the camera is doing to desktop-video.log.", () => opt.VirtualCamera, value => { opt.VirtualCamera = value; NxRemotePlay.Client.Targets.VirtualCameraFeed.Apply(value); }));
                     items.Add(new("video", NxRemotePlay.Client.Targets.VirtualCameraFeed.IsInstalled ? "Remove the virtual camera" : "Install the virtual camera", "Adds or removes the camera for your Windows account only, so it needs no administrator rights. The app copies a small file to your AppData folder and registers it; programs that are already open need a restart to see the camera. Browsers and camera programs keep the file open while they run, so after Remove the old file may stay until they are closed; installing again always works. Windows privacy settings must allow desktop apps to use the camera. Only 64-bit programs can use it.", Value: NxRemotePlay.Client.Targets.VirtualCameraFeed.Status, Activate: NxRemotePlay.Client.Targets.VirtualCameraFeed.InstallOrRemoveInBackground));
@@ -907,7 +1165,6 @@ internal sealed partial class DesktopView : View
                 items.Add(Edit("chip", "Hardware decoder", "Which FFmpeg decoder turns the Switch's H.264 video back into a picture. Automatic (recommended) uses the normal decoder, which is plenty fast on a regular PC. Only enter a name if you have an FFmpeg build that includes a hardware decoder, for example on a small PC such as a Raspberry Pi. If it is not available the player shows an error, so type Automatic to go back. Applies the next time you connect.", opt.DecoderName ?? "Automatic", value => opt.DecoderName = value == "Automatic" || value.Length == 0 ? null : value));
                 items.Add(Toggle("chip", "Force software rendering (restart)", "Draws the picture with the processor instead of the graphics card. Try it if the window is black, flickers or crashes, which can happen with some graphics drivers or remote-desktop sessions. It uses more CPU and can be slower. Takes effect after you restart the app.", () => opt.ForceSoftwareRenderer, value => opt.ForceSoftwareRenderer = value));
                 items.Add(Toggle("chip", "Use CPU SIMD instructions", "Lets the processor handle audio in bigger batches with its vector (SIMD) instructions. It is only used when saving recordings, to prepare the sound for the MP4 file, and has no effect on watching a stream. Leave it on unless a recording has audio problems.", () => opt.UseSIMDAcceleration, value => opt.UseSIMDAcceleration = value));
-                items.Add(Toggle("chip", "Uncap streaming framerate (restart)", "The stream screen normally redraws at most 60 times a second. When on, that limit is removed and the window redraws in step with your monitor's refresh rate, which can cut a little delay on 120 or 144 Hz screens but uses more power. Takes effect after you restart the app.", () => opt.UncapStreaming, value => opt.UncapStreaming = value));
                 items.Add(Toggle("chip", "Uncap GUI framerate (restart)", "Removes the limit on how often the app's own screens redraw, so they follow your monitor's refresh rate. It can feel smoother on high refresh rate screens but raises CPU and graphics use. Rarely needed. Takes effect after you restart the app.", () => opt.UncapGUI, value => opt.UncapGUI = value));
                 items.Add(Stepper(Edit("plug", "USB audio batching", "How many sound chunks the Switch bundles into each USB packet: every packet carries this number plus one. Range 0 to 5, default 3. Higher means fewer, larger packets, which helps if USB hiccups, at the cost of a little more sound delay. Lower reacts faster but may crackle on a weak connection. Applies the next time you connect.", opt.Streaming.AudioBatching.ToString(), value =>
                 {
@@ -949,6 +1206,19 @@ internal sealed partial class DesktopView : View
         float line = Measure("Ag", size, true).Y * .82f;
         Text(name[..cut], 110, y + 29 - line, size, true, color);
         Text(name[(cut + 1)..], 110, y + 29, size, true, color);
+    }
+    // A value too wide for the right-hand side (a long folder path) is written into the description instead of being cut.
+    Item ValueInDescription(Item item)
+    {
+        const float widest = 320;
+        if (item.Get is not null || item.Step is not null || item.External || Measure(item.Value, 24, true).X <= widest) return item;
+        return item with { Desc = item.Desc + " Now: " + item.Value, Value = "" };
+    }
+    // The size a one-line label needs so that it fits maxWidth (it shrinks, never gets cut).
+    float FitSize(string text, float size, float maxWidth)
+    {
+        float width = Measure(text, size).X;
+        return width <= maxWidth ? size : Math.Max(12, size * maxWidth / width);
     }
     // Greedy word wrap in design units.
     List<string> Wrap(string text, float size, float width)
@@ -994,7 +1264,7 @@ internal sealed partial class DesktopView : View
         // Content
         Text(TabNames[tab], 356, 96, 46, true);
         Text(TabSubtitles[tab], 356, 152, 22, false, Muted);
-        var items = SettingsItems(tab);
+        var items = SettingsItems(tab).Select(ValueInDescription).ToList();
         lastItems = items;
         if (items.Count > 0) padItem = Math.Clamp(padItem, 0, items.Count - 1);
         const float cardWidth = 868, cardTop = 194, cardMax = 426, descSize = 18, descLine = 23, minRow = 74, layoutWidth = cardWidth - 16;
@@ -1084,7 +1354,7 @@ internal sealed partial class DesktopView : View
                     list.AddLine(c + new Vector2(-4, -9) * scale, c + new Vector2(4, 0) * scale, iconColor, 2.4f * scale);
                     list.AddLine(c + new Vector2(4, 0) * scale, c + new Vector2(-4, 9) * scale, iconColor, 2.4f * scale);
                     var valueSize = Measure(item.Value, 24, true);
-                    list.AddText(Owner.DesktopBold, 24 * scale, p + new Vector2(right - 24 - valueSize.X, rowHeight / 2 - valueSize.Y / 2) * scale, White, item.Value);
+                    if (item.Value.Length > 0) list.AddText(Owner.DesktopBold, 24 * scale, p + new Vector2(right - 24 - valueSize.X, rowHeight / 2 - valueSize.Y / 2) * scale, White, item.Value);
                 }
             }
             // name (shrunk to fit) and the wrapped description, centred as a block in the row
@@ -1111,19 +1381,20 @@ internal sealed partial class DesktopView : View
         ImGui.EndChild();
         ImGui.PopStyleVar(2);
         ImGui.PopStyleColor();
-        if (openEditPopup) { openEditPopup = false; ImGui.OpenPopup("Edit setting"); }
+        if (openEditPopup) { openEditPopup = false; ImGui.OpenPopup("Edit setting"); editKeyboardPending = true; }
 
         // Footer: Back (left), status (right)
         ImGui.SetCursorScreenPos(At(48, 634));
         bool back = ImGui.InvisibleButton("settings back", new Vector2(150, 48) * scale);
-        bool backHot = ImGui.IsItemHovered() || ImGui.IsItemFocused();
+        bool backHot = Highlighted(ImGui.IsItemHovered(), ImGui.IsItemFocused());
         draw.AddRectFilled(At(48, 634), At(198, 682), backHot ? Color(.17f, .23f, .38f) : Color(.12f, .17f, .29f), 24 * scale);
         u = Math.Clamp(scale, .72f, 1.6f);
         PadGlyph(PadButton.East, At(78, 658), 28 * scale);
         Text("Back", 102, 658 - Measure("Back", 24, true).Y / 2, 24, true);
         if (back) { page = Page.Home; streamSettings = false; error = ""; }
-        var statusSize = Measure(status, 22);
-        Text(status, 1224 - statusSize.X, 658 - statusSize.Y / 2, 22, false, Color(.88f, .92f, 1f));
+        float statusFont = FitSize(status, 22, 940);
+        var statusSize = Measure(status, statusFont);
+        Text(status, 1224 - statusSize.X, 658 - statusSize.Y / 2, statusFont, false, Color(.88f, .92f, 1f));
         draw.AddCircleFilled(At(1224 - statusSize.X - 18, 658), 6 * scale, Color(.20f, .85f, .40f), 16);
         if (error.Length > 0 || usbError.Length > 0) ErrorCard(error.Length > 0 ? error : usbError, 640, 628);
     }
@@ -1154,6 +1425,7 @@ internal sealed partial class DesktopView : View
         if (key == SDL2.SDL.SDL_Keycode.SDLK_s) Screenshot();
         if (key == SDL2.SDL.SDL_Keycode.SDLK_r) ToggleRecording();
         if (key == SDL2.SDL.SDL_Keycode.SDLK_t) Rotate();
+        if (key == SDL2.SDL.SDL_Keycode.SDLK_u) CycleUpscaling();
         if (key == SDL2.SDL.SDL_Keycode.SDLK_f) Program.SdlCtx.SetFullScreen(!Program.SdlCtx.IsFullscreen);
         if (player!.Manager.AudioTarget is { } audio)
         {
@@ -1186,26 +1458,64 @@ internal sealed partial class DesktopView : View
         catch (Exception ex) { error = "Screenshot failed: " + ex.Message; Notify("Screenshot failed", ex.Message, Bad, 6, sidebar: true); }
     }
     void Rotate() { player!.RotateClockwise(); rotation = (rotation + 1) % 4; }
+    // The recording file and its encoder are opened beside the interface (a hardware encoder takes about half a second to open).
     void ToggleRecording()
     {
-        if (player is null) return;
-        try
+        if (player is null || recorderStarting) return;
+        if (recorder is not null)
         {
-            if (recorder is not null) { StopRecording(); return; }
-            Directory.CreateDirectory(Program.Options.RecordingsPath);
-            var manager = player.Manager;
-            recordingPath = Program.Options.GetFilePathForVideo();
-            recorder = new Mp4Output(recordingPath, manager.HasVideo ? new Mp4VideoTarget() : null, manager.HasAudio ? new Mp4AudioTarget() : null);
-            recorder.Start(); manager.ChainTargets(recorder.VideoTarget, recorder.AudioTarget);
-            recordingStart = ImGui.GetTime();
-            Notify("Recording started", recordingPath, Bad, 4, sidebar: true);
+            try { StopRecording(); }
+            catch (Exception ex) { error = "Recording could not finish: " + ex.Message; }
+            return;
         }
-        catch (Exception ex) { recorder?.Dispose(); recorder = null; error = "Recording failed: " + ex.Message; Notify("Recording failed", ex.Message, Bad, 6, sidebar: true); }
+        string path;
+        try { Directory.CreateDirectory(Program.Options.RecordingsPath); path = Program.Options.GetFilePathForVideo(); }
+        catch (Exception ex) { error = "Recording failed: " + ex.Message; Notify("Recording failed", ex.Message, Bad, 6, sidebar: true); return; }
+        var manager = player.Manager;
+        bool hasVideo = manager.HasVideo, hasAudio = manager.HasAudio, shown = hasVideo && !Program.Options.RecordReceivedStream;
+        var (w, h) = player.ShownSize;
+        int current = generation;
+        recorderStarting = true;
+        Task.Run(() =>
+        {
+            Mp4Output? output = null;
+            string? fallback = null, failure = null;
+            try
+            {
+                if (shown)
+                {
+                    output = new Mp4Output(path, null, hasAudio ? new Mp4AudioTarget() : null, new Mp4ShownVideoTarget(w, h));
+                    try { output.Start(); }
+                    catch (Exception ex) { output.Dispose(); output = null; fallback = ex.Message; }
+                }
+                if (output is null)
+                {
+                    output = new Mp4Output(path, hasVideo ? new Mp4VideoTarget() : null, hasAudio ? new Mp4AudioTarget() : null);
+                    output.Start();
+                }
+            }
+            catch (Exception ex) { output?.Dispose(); output = null; failure = ex.Message; }
+            Owner.PostAction(() =>
+            {
+                recorderStarting = false;
+                if (output is null) { error = "Recording failed: " + failure; Notify("Recording failed", failure ?? "", Bad, 6, sidebar: true); return; }
+                if (generation != current || player is null) { output.Dispose(); return; }
+                recorder = output;
+                recordingPath = path;
+                player.Manager.ChainTargets(output.VideoTarget, output.AudioTarget);
+                Mp4ShownVideoTarget.Current = output.ShownTarget;
+                recordingStart = ImGui.GetTime();
+                Notify("Recording started", fallback is null ? path : "Recording the stream as received: " + fallback, Bad, fallback is null ? 4 : 8, sidebar: true);
+            });
+        });
     }
     void StopRecording()
     {
         var output = recorder; recorder = null;
         if (output is null) return;
+        Mp4ShownVideoTarget.Current = null;
+        if (output.ShownTarget is { } shown)
+            VideoFlowStats.Append($"recording of the shown picture: {shown.EncoderName}, {shown.Captured} pictures, {shown.Dropped} not recorded, slowest read-back {shown.WorstCaptureMs:F1} ms");
         player!.Manager.UnchainTargets(output.VideoTarget, output.AudioTarget);
         try { output.Stop(); } finally { output.Dispose(); }
         Notify("Recording stopped", recordingPath, Warn, 4, sidebar: true);

@@ -2,7 +2,8 @@
  * applet-mitm - Track B
  * Batched SD-card logger (libstratosphere fs) and latest-step breadcrumb.
  *
- *   sdmc:/config/nxremoteplay/host_log.txt   bounded background batches
+ *   sdmc:/config/nxremoteplay/host_log.txt   bounded background batches, each line starts with the local date and time;
+ *                                            host_log.prev.txt and host_log.prev2.txt are the two boots before
  *   sdmc:/config/nxremoteplay/host_last.txt  single line: the step currently in flight
  *
  * Sudden power loss can lose the pending batch. Explicit aborts flush it first.
@@ -29,8 +30,16 @@ extern Stats g_stats;
 
 void LogInit();
 void LogFlush(); // Blocking: explicit fatal paths only, never the media loop.
-/* always true in this build: the log is sdmc:/config/nxremoteplay/host_log.txt (capped) */
+/* always true in this build: the log is sdmc:/config/nxremoteplay/host_log.txt */
 void LogLine(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Development detail (per-frame lines, per-window timing breakdowns, setup traces, counters) is LogDev: compiled out of
+ * shipping builds, back with DEFINES=-DNXRP_DEV_LOG=1. Shipping logs keep stream start/stop and their reasons, picture
+ * size and bitrate decisions, errors and stalls, and one summary per 40 s window - what an end user's log needs. */
+#ifndef NXRP_DEV_LOG
+#define NXRP_DEV_LOG 0
+#endif
+#define LogDev(...)                                                                                                        do                                                                                                                     {                                                                                                                          if constexpr (NXRP_DEV_LOG != 0)                                                                                       {                                                                                                                          ::ams::mitm::applet::LogLine(__VA_ARGS__);                                                                         }                                                                                                                  } while (0)
 /* true holds lines and suppresses breadcrumbs; false queues the held lines. */
 void LogDefer(bool on);
 

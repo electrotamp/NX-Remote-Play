@@ -15,6 +15,9 @@
 // remote viewer), n in capability byte 13. Slot 0 stays the hosting desktop's pad, exactly as before. The
 // legacy slot-capacity byte (12) stays 1 so desktops that predate this keep validating the record.
 #define USB_CAP_VIEWER_SLOTS 64u
+// The console takes the desktop's USB video bitrate during a stream: operation 10, slot 0, length 4, payload a
+// little-endian u32 in kbps, 0 = Auto. Desktops send it only to a console that sets this bit.
+#define USB_CAP_VIDEO_BITRATE 128u
 #define USB_VIEWER_SLOTS 3
 typedef struct __attribute__((packed))
 {
@@ -66,6 +69,8 @@ static inline bool UsbControlValid(const UsbControlFrame *f)
         return f->length == 37;
     case 9:
         return f->length == 5;
+    case 10:
+        return f->length == 4;
     default:
         return false;
     }
