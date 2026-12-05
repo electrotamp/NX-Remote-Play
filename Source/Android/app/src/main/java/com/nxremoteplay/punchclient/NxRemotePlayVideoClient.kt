@@ -54,6 +54,12 @@ class NxRemotePlayVideoClient(
     // both through UpscaleRenderer
     private val upscaleMode: Int = 0,
     private val assets: android.content.res.AssetManager? = null,
+    // Sent once after the handshake when the host announces viewer names (ViewerName.ACK).
+    private val viewerName: String = "",
+    // Whether the host announced it can free this viewer's pad on request (PadRelease.ACK).
+    private val onPadReleaseSupport: (Boolean) -> Unit = {},
+    // Signs the host's device-key challenge (DeviceKey.packet); null leaves the key unsent.
+    private val deviceKeyPacket: ((ByteArray) -> ByteArray?)? = null,
 ) {
 
     // The server may be a hostname (default play.nxremoteplay.com): resolve it here, on the stream
@@ -402,6 +408,22 @@ class NxRemotePlayVideoClient(
         }
 
         onLog("Video: handshake OK - starting decoder")
+        onPadReleaseSupport(leU32(response, PadRelease.ACK_OFFSET) == PadRelease.ACK)
+        if (viewerName.isNotEmpty() && leU32(response, ViewerName.ACK_OFFSET) == ViewerName.ACK) {
+            onFeedback(ViewerName.packet(viewerName))
+            onLog("Video: host takes viewer names; name sent")
+        }
+        if (deviceKeyPacket != null && leU32(response, DeviceKey.ACK_OFFSET) == DeviceKey.ACK) {
+            val challenge =
+                response.copyOfRange(
+                    DeviceKey.CHALLENGE_OFFSET,
+                    DeviceKey.CHALLENGE_OFFSET + DeviceKey.CHALLENGE_BYTES,
+                )
+            deviceKeyPacket.invoke(challenge)?.let {
+                onFeedback(it)
+                onLog("Video: proved this phone's device key")
+            }
+        }
         val delivery = DeliveryFeedback()
         val feedbackEnabled = leU32(response, 4) == DeliveryFeedback.ACK
         onLog(

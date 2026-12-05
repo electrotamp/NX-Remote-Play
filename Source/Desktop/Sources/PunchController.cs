@@ -105,11 +105,22 @@ internal sealed class PunchController(IInputSink source) : IDisposable
             lx = Axis(SDL_GameControllerAxis.SDL_CONTROLLER_AXIS_LEFTX); ly = Axis(SDL_GameControllerAxis.SDL_CONTROLLER_AXIS_LEFTY, true);
             rx = Axis(SDL_GameControllerAxis.SDL_CONTROLLER_AXIS_RIGHTX); ry = Axis(SDL_GameControllerAxis.SDL_CONTROLLER_AXIS_RIGHTY, true);
         }
-        if (!enabled)
+        // The pad takes a player place on its first real input, as every viewer's does. A gamepad that is only plugged in
+        // must not hold one: a single-player game then reopens the Controller applet each time a viewer's pad joins.
+        // Turning the controller off after it took a player place: let go of everything, then ask a host that supports it
+        // to free the place (an older host keeps it until this viewer leaves).
+        if (!enabled && padStarted && source.TakesPadRelease)
         {
-            // "disconnect controller" per client. With the controller off this client sends no pad packets at all, not even
-            // neutral refreshes, so the console's pad for it is released after 1 s of silence and the client no longer holds a player place
-            // (it used to hold one for as long as it was connected, pushing the Lite's own controls to Player 3). HOME and the touchscreen still work.
+            padStarted = false;
+            sending = Release();
+            return;
+        }
+        if (!enabled) padStarted = false;
+        else if (keys != 0 || lx != 0 || ly != 0 || rx != 0 || ry != 0) padStarted = true;
+        if (!padStarted)
+        {
+            // No pad packets at all, not even neutral refreshes, so an untouched viewer never takes a player place. This is
+            // also "Controller: Off". HOME and the touchscreen still work.
             bool needs = home || homeWasOn || touchPressed || touchWasPressed;
             homeWasOn = home; touchWasPressed = touchPressed;
             if (!needs) return;
@@ -135,7 +146,12 @@ internal sealed class PunchController(IInputSink source) : IDisposable
         BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(1), x);
         BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(3), y); return packet;
     }
-    bool homeWasOn, touchWasPressed;
+    bool homeWasOn, touchWasPressed, padStarted;
+    async Task Release()
+    {
+        await source.SendInput(Packet(0, 0, 0, 0, 0));
+        await source.SendInput(PadRelease.Packet());
+    }
     async Task SendExtras(bool home, byte[] touch)
     {
         await source.SendInput(new byte[] { 3, home ? (byte)1 : (byte)0, 0, 0, 0 });

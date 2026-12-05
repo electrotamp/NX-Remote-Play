@@ -46,7 +46,7 @@ typedef struct {
 } UdpmRtxSlot;
 
 typedef struct {
-	uint32_t frames, retransmits;
+	uint32_t frames, datagrams, parity_datagrams, retransmits;
 	uint64_t bytes, paced_wait_us;
 } UdpmSenderStats;
 

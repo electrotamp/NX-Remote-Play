@@ -106,7 +106,8 @@ void NxRemotePlay_AppInit(void)
     // pattern NxRemotePlay's own code already uses for its stream stack areas below.
     rc = hiddbgAttachHdlsWorkBuffer(&g_hidplusSessionId, g_hidplusWorkMem, sizeof(g_hidplusWorkMem));
 
-    // Keep the screenshot service available for final-visible capture.
+    // caps:sc for the screenshot source (nxrp_source.c): opened once here and kept, so its own per-frame
+    // capsscInitialize/capsscExit only change the reference count instead of reopening the one shared session.
     rc = capsscInitialize();
 
 }

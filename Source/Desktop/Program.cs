@@ -56,6 +56,9 @@ namespace NxRemotePlay.Client
         }
         public static void Main(string[] args)
         {
+            if (CrashDumps.Relaunch(args))
+                return;
+            CrashDumps.Prune();
             RunApp();
         }
 

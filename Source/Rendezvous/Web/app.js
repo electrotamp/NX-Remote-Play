@@ -59,7 +59,7 @@ async function exportLogs() {
 }
 // Update check: asks GitHub for the newest published release and compares its tag with this page's version.
 // The desktop app, the Android app and the Switch app make the same check (COMPATIBILITY.md "Update check").
-const NX_WEB_VERSION = '1.0.0-beta.1';
+const NX_WEB_VERSION = '1.0.0-beta.2';
 const NX_RELEASES_API = 'https://api.github.com/repos/ElectroTamp/NX-Remote-Play/releases?per_page=10';
 let updateRunning = false,
   updateAnnounced = false;
@@ -632,8 +632,65 @@ function clear() {
 function signal(type, payload) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ session: '', type, payload }));
 }
+// ---- name and device key for the host (Desktop Sources/DeviceKey.cs) ----
+// A desktop host that keeps names and trusted devices offers "k1,<challenge hex>" on the home channel. The page answers with its
+// nickname ("n1,<name>") and, where the browser allows it (a secure page), "k1,<public key hex>,<signature hex>": an ECDSA P-256
+// key made once per browser, kept in IndexedDB and never readable by the page, signing SHA-256("NXRP-DEVKEY-1" || challenge).
+const nicknameMax = 24;
+function cleanNickname(text) {
+  return Array.from(String(text || '').replace(/[ -]/g, '').trim())
+    .slice(0, nicknameMax)
+    .join('')
+    .trim();
+}
+function deviceKeyStore(mode, use) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('nx-remote-play', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('keys');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result,
+        request = use(db.transaction('keys', mode).objectStore('keys'));
+      request.onsuccess = () => {
+        resolve(request.result);
+        db.close();
+      };
+      request.onerror = () => {
+        reject(request.error);
+        db.close();
+      };
+    };
+  });
+}
+async function deviceKeyPair() {
+  const saved = await deviceKeyStore('readonly', (store) => store.get('device'));
+  if (saved) return saved;
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  await deviceKeyStore('readwrite', (store) => store.put(pair, 'device'));
+  return pair;
+}
+const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+async function answerKeyOffer(channel, challengeHex) {
+  const name = cleanNickname(el('nickname').value);
+  if (name && channel.readyState === 'open') channel.send('n1,' + name);
+  if (!window.isSecureContext || !crypto.subtle || !window.indexedDB || !/^[0-9a-f]{32}$/.test(challengeHex)) return;
+  try {
+    const pair = await deviceKeyPair(),
+      challenge = new Uint8Array(challengeHex.match(/../g).map((h) => parseInt(h, 16))),
+      message = new Uint8Array([...new TextEncoder().encode('NXRP-DEVKEY-1'), ...challenge]),
+      publicKey = await crypto.subtle.exportKey('raw', pair.publicKey),
+      signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, message);
+    if (channel.readyState === 'open') channel.send('k1,' + toHex(publicKey) + ',' + toHex(signature));
+  } catch (error) {
+    nxLog('device key unavailable: ' + (error && error.message));
+  }
+}
 function receiveHome(event) {
   if (typeof event.data === 'string') {
+    if (event.data.startsWith('k1,')) {
+      void answerKeyOffer(event.target, event.data.slice(3));
+      return;
+    }
     if (event.data === 'game') {
       // An image load can finish after the game notification and cover live video.
       // Keep the displayed HOME image until a decoded game frame, but retire pending loads.
@@ -1103,6 +1160,12 @@ const prefs = {
     } catch {}
   },
 };
+// The nickname a desktop host shows for this browser (see answerKeyOffer), remembered like every other setting.
+el('nickname').value = cleanNickname(prefs.get('nickname', ''));
+el('nickname').addEventListener('change', () => {
+  el('nickname').value = cleanNickname(el('nickname').value);
+  prefs.set('nickname', el('nickname').value);
+});
 const phoneLandscape = () => matchMedia('(max-height:520px) and (orientation:landscape)').matches,
   touchDevice = () => matchMedia('(pointer:coarse)').matches;
 const ui = {

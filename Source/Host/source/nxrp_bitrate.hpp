@@ -7,6 +7,10 @@ class NxrpBitrate
 {
   public:
     static constexpr uint32_t TargetBps = 10000000;
+    // Video target while nothing takes the stream over Wi-Fi: the USB bridge carries it (link measured near 37 MB/s).
+    // The highest USB video target: the desktop's slider reaches 40 Mbps; Auto stays at or below 30 (UsbRate in
+    // applet_mitm_nv.cpp). Higher rates slow the console's frame reads: MK8D 1080p sent 58.7 fps at 20, 52-54 at 30.
+    static constexpr uint32_t UsbTargetBps = 40000000;
     static constexpr uint8_t InitialQp = 30;
     // The 1 s window below reacted only after a busy scene had already queued 0.5-0.9 s of video
     // on the path (run 1793507133929: 10-12 Mbps against a 7.464 Mbps budget, QP moved 1-3 steps a
@@ -26,7 +30,7 @@ class NxrpBitrate
     }
     void SetTargetBps(uint32_t target)
     {
-        target_bps = target < 128000u ? 128000u : target > TargetBps ? TargetBps : target;
+        target_bps = target < 128000u ? 128000u : target > UsbTargetBps ? UsbTargetBps : target;
     }
     uint32_t VideoTargetBps() const
     {
@@ -65,8 +69,6 @@ class NxrpBitrate
         const uint64_t wall_rate = bytes * 8000000000ULL / elapsed;
         const uint64_t projected = bytes * 8ULL * demand_fps / count;
         uint64_t rate = wall_rate > projected ? wall_rate : projected;
-        if (rate > burst_peak_bps)
-            burst_peak_bps = rate > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(rate);
         const uint64_t budget = static_cast<uint64_t>(target_bps) * PFrameSharePercent / 100;
         if (rate <= budget * 11 / 10)
             return false;
@@ -80,17 +82,8 @@ class NxrpBitrate
         *next_qp = static_cast<uint8_t>(next);
         if (next == current_qp)
             return false;
-        ++burst_cuts;
         burst_cut_in_window = true;
         return true;
-    }
-    uint32_t LastBurstCuts() const
-    {
-        return last_burst_cuts;
-    }
-    uint32_t LastBurstPeakBps() const
-    {
-        return last_burst_peak_bps;
     }
     bool Step(uint64_t now_ns, uint8_t current_qp, uint8_t *next_qp, uint32_t *bps)
     {
@@ -119,9 +112,6 @@ class NxrpBitrate
         *next_qp = static_cast<uint8_t>(next);
         start_ns = now_ns;
         window_bytes = frames = 0;
-        last_burst_cuts = burst_cuts;
-        last_burst_peak_bps = burst_peak_bps;
-        burst_cuts = burst_peak_bps = 0;
         burst_cut_in_window = false;
         return true;
     }
@@ -133,6 +123,5 @@ class NxrpBitrate
     uint32_t target_bps = TargetBps;
     uint64_t burst_start_ns, burst_bytes = 0;
     uint32_t burst_frames = 0;
-    uint32_t burst_cuts = 0, burst_peak_bps = 0, last_burst_cuts = 0, last_burst_peak_bps = 0;
     bool burst_cut_in_window = false;
 };

@@ -1,8 +1,12 @@
 package com.nxremoteplay.punchclient
 
 import android.content.Context
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 
-// Persist the server, last-used session credentials and force-cellular preference locally.
+// Persist the server, last-used session credentials, favorites, nickname and force-cellular
+// preference locally.
 object Prefs {
     private const val FILE = "punch_client_prefs"
     private const val KEY_SERVER = "rendezvous_server"
@@ -13,6 +17,9 @@ object Prefs {
     private const val KEY_UDP_VIDEO = "udp_video"
     private const val KEY_AUDIO_DELAY_MS = "audio_delay_ms"
     private const val KEY_UPSCALE = "picture_upscale"
+    private const val KEY_NICKNAME = "viewer_nickname"
+    private const val KEY_FAVORITES = "favorites"
+    private const val KEY_CONTROLLER = "controller_enabled"
 
     // The Rendezvous server this project's own hardware testing runs against.
     const val DefaultServer = "play.nxremoteplay.com"
@@ -61,6 +68,65 @@ object Prefs {
 
     fun setLastSession(context: Context, id: String, password: String) {
         p(context).edit().putString(KEY_LAST_ID, id).putString(KEY_LAST_PASSWORD, password).apply()
+    }
+
+    // The name this phone shows to a host it joins (empty: the phone's own name).
+    fun getViewerNickname(context: Context): String =
+        p(context).getString(KEY_NICKNAME, "") ?: ""
+
+    fun setViewerNickname(context: Context, value: String) {
+        p(context).edit().putString(KEY_NICKNAME, ViewerName.clean(value)).apply()
+    }
+
+    // A console saved on the Join page: a name chosen by the user plus its Session ID and Password
+    // (stored as plain text like the last-used session).
+    data class Favorite(val name: String, val id: String, val password: String)
+
+    fun getFavorites(context: Context): List<Favorite> =
+        parseFavorites(p(context).getString(KEY_FAVORITES, null))
+
+    fun setFavorites(context: Context, list: List<Favorite>) {
+        p(context).edit().putString(KEY_FAVORITES, formatFavorites(list)).apply()
+    }
+
+    // Saving an ID that already exists updates its name and password; a blank name uses the ID.
+    fun withFavorite(list: List<Favorite>, name: String, id: String, password: String): List<Favorite> {
+        val entry = Favorite(name.trim().ifEmpty { id }, id, password)
+        val index = list.indexOfFirst { it.id == id }
+        return if (index < 0) list + entry else list.toMutableList().also { it[index] = entry }
+    }
+
+    fun parseFavorites(text: String?): List<Favorite> {
+        if (text.isNullOrBlank()) return emptyList()
+        return try {
+            val array = JSONArray(text)
+            (0 until array.length()).mapNotNull { i ->
+                val o = array.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id")
+                if (id.isEmpty()) null
+                else Favorite(o.optString("name").ifEmpty { id }, id, o.optString("password"))
+            }
+        } catch (_: JSONException) {
+            emptyList()
+        }
+    }
+
+    fun formatFavorites(list: List<Favorite>): String =
+        JSONArray(
+                list.map {
+                    JSONObject()
+                        .put("name", it.name)
+                        .put("id", it.id)
+                        .put("password", it.password)
+                })
+            .toString()
+
+    // "Controller: Off" in the stream menu: this phone's controller and on-screen buttons stop
+    // reaching the console, so it watches without taking a player.
+    fun getControllerEnabled(context: Context): Boolean = p(context).getBoolean(KEY_CONTROLLER, true)
+
+    fun setControllerEnabled(context: Context, value: Boolean) {
+        p(context).edit().putBoolean(KEY_CONTROLLER, value).apply()
     }
 
     fun getForceCellular(context: Context): Boolean =

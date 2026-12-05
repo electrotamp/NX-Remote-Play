@@ -18,6 +18,8 @@ internal sealed class BridgeSignalingClient : IBridgeOwnerClient
     readonly Uri address;
     readonly byte[]? pin;
     public string ServerHost => address.Host;
+    TimeSpan serverClockOffset;
+    public TimeSpan ServerClockOffset => serverClockOffset;
     internal BridgeSignalingClient(Uri address, string? certificatePin = null)
     {
         if (address.Scheme != "https" || !string.IsNullOrEmpty(address.UserInfo) || address.AbsolutePath != "/")
@@ -48,6 +50,8 @@ internal sealed class BridgeSignalingClient : IBridgeOwnerClient
     async Task<TResult> Post<T, TResult>(string path, T body, JsonTypeInfo<T> input, JsonTypeInfo<TResult> output, CancellationToken cancel)
     {
         using var response = await http.PostAsJsonAsync(path, body, input, cancel);
+        // The server stamps every reply with its clock (whole seconds); a computer whose clock is a few seconds off still judges challenges right.
+        if (response.Headers.Date is { } serverTime) serverClockOffset = serverTime - DateTimeOffset.UtcNow;
         response.EnsureSuccessStatusCode();
         // Read bounded response before JSON; do not accept unbounded/chunked JSON from a server.
         await response.Content.LoadIntoBufferAsync(4096, cancel);
@@ -59,15 +63,15 @@ internal sealed class BridgeSignalingClient : IBridgeOwnerClient
         Post("v1/owner/proof", request, BridgeJson.Default.BridgeProofRequest, BridgeJson.Default.BridgeRouteReply, cancel);
     internal Task<BridgeJoinReply> Join(string id, string password, CancellationToken cancel) =>
         Post("v1/join", new BridgeJoinRequest(id, password), BridgeJson.Default.BridgeJoinRequest, BridgeJson.Default.BridgeJoinReply, cancel);
-    internal static void ValidateChallenge(BridgeChallengeReply reply, BridgeChallengeRequest requested)
+    internal static void ValidateChallenge(BridgeChallengeReply reply, BridgeChallengeRequest requested, TimeSpan serverClockOffset = default, TimeSpan clockTolerance = default)
     {
         var actual = reply.Request;
         if (actual is null || actual.Id != requested.Id || actual.Action != requested.Action || actual.Kind != requested.Kind ||
             actual.Owner != requested.Owner || actual.Endpoint != requested.Endpoint || actual.Generation == 0 ||
             requested.Generation != 0 && actual.Generation != requested.Generation)
             throw new IOException("Signaling challenge changed the requested owner scope.");
-        long remaining = reply.ExpiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (remaining <= 0 || remaining > 15000) throw new IOException("Signaling challenge expired or has invalid lifetime.");
+        long remaining = reply.ExpiresAt - (DateTimeOffset.UtcNow + serverClockOffset).ToUnixTimeMilliseconds();
+        if (remaining <= -clockTolerance.TotalMilliseconds || remaining > 15000 + clockTolerance.TotalMilliseconds) throw new IOException("Signaling challenge expired or has invalid lifetime.");
         var expected = OwnerProofBytes.Serialize(actual.Id, actual.Action, actual.Kind, actual.Owner, actual.Endpoint, actual.Generation, reply.Nonce, reply.ExpiresAt);
         if (reply.Canonical is null || !expected.AsSpan().SequenceEqual(reply.Canonical))
             throw new IOException("Signaling challenge bytes do not match their scope.");

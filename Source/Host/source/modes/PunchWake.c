@@ -26,6 +26,11 @@
 // sessions expire after 5 min and REFRESH is limited to 10 per 10 s per public IP (this console uses 1 per 10 s).
 #define REFRESH_INTERVAL_MS 10000
 #define POLL_MS 250
+// After a refused check-in (typically a USB unplug: the desktop's bridge lease lives on at the server until it expires,
+// up to 15 s, and the desktop cannot release it without the console's USB signature) the next try comes this soon, so
+// the console takes its route back within 1.5 s of the lease ending instead of up to 10 s later.
+#define RETRY_INTERVAL_MS 1500   // two packets per try; the server allows 30 per 10 s per address
+#define FAST_RETRIES 20
 #define REPLY_TIMEOUT_MS 5000
 #define REPLY_BUF_MAX 64
 #define CRED_MAX 6 // 5 chars + NUL
@@ -343,8 +348,8 @@ static void DoUnregister(void)
 {
     if (PunchWake_IsTemporarilySuspended())
         return;
-    char message[32];
-    npf_snprintf(message, sizeof(message), "UNREGISTER %s %s", g_sessionId, g_password);
+    char message[64];
+    npf_snprintf(message, sizeof(message), "UNREGISTER %s %s" NXREMOTEPLAY_RENDEZVOUS_TAG, g_sessionId, g_password);
 
     int sock = SocketUdp();
     if (sock == SOCKET_INVALID)
@@ -361,16 +366,16 @@ static void DoUnregister(void)
 static void DoRegisterCycle(void)
 {
     char reply[REPLY_BUF_MAX];
-    char message[32];
+    char message[64];
     SetSnapshot(HostingState_Requesting, NULL);
 
     // A manual "new code" always wins over resuming.
     const bool wasForced = atomic_load(&g_forceNewNextRegister);
     bool reclaiming = !wasForced && IdentityIsFresh();
     if (reclaiming)
-        npf_snprintf(message, sizeof(message), "REGISTER %s %s", g_persistedId, g_persistedPassword);
+        npf_snprintf(message, sizeof(message), "REGISTER %s %s" NXREMOTEPLAY_RENDEZVOUS_TAG, g_persistedId, g_persistedPassword);
     else
-        strcpy(message, "REGISTER");
+        strcpy(message, "REGISTER" NXREMOTEPLAY_RENDEZVOUS_TAG);
 
     if (!DoExchange(message, reply, sizeof(reply)) || strncmp(reply, "REGISTERED ", 11) != 0)
     {
@@ -441,8 +446,8 @@ static void DoRegisterCycle(void)
 static void DoRefreshCycle(void)
 {
     char reply[REPLY_BUF_MAX];
-    char message[32];
-    npf_snprintf(message, sizeof(message), "REFRESH %s %s", g_sessionId, g_password);
+    char message[64];
+    npf_snprintf(message, sizeof(message), "REFRESH %s %s" NXREMOTEPLAY_RENDEZVOUS_TAG, g_sessionId, g_password);
 
     if (!DoExchange(message, reply, sizeof(reply)))
     {
@@ -465,8 +470,16 @@ static void DoRefreshCycle(void)
 static size_t DirectExchange(int socket, struct sockaddr_in *address, const u8 *request, size_t size,
                              u8 reply[USB_OWNER_MAX + 64])
 {
+    // The version tag follows the binary message so the server's accepted-versions policy covers the check-in
+    // too, not only the text commands (COMPATIBILITY.md K3).
+    static const char tag[] = NXREMOTEPLAY_RENDEZVOUS_TAG;
+    u8 tagged[128 + sizeof(tag) - 1];
+    if (size > 128)
+        return 0;
+    memcpy(tagged, request, size);
+    memcpy(tagged + size, tag, sizeof(tag) - 1);
     if (PunchWake_IsTemporarilySuspended() ||
-        !SocketUDPSendTo(socket, request, size, (struct sockaddr *)address, sizeof(*address)))
+        !SocketUDPSendTo(socket, tagged, size + sizeof(tag) - 1, (struct sockaddr *)address, sizeof(*address)))
         return 0;
     u64 start = svcGetSystemTick();
     while (!PunchWake_IsTemporarilySuspended() && svcGetSystemTick() - start < armNsToTicks(2000000000ULL))
@@ -562,9 +575,11 @@ static bool DirectCycle(u8 action)
     memset(request, 0, sizeof(request));
     SocketClose(&socket);
     static u64 nextReportTick;
+    static bool lastSuccess = true;
     const u64 now = svcGetSystemTick();
-    if (now >= nextReportTick)
+    if (now >= nextReportTick || success != lastSuccess)
     {
+        lastSuccess = success;
         NetworkSupportLine("authenticated hosting check-in: %s", success ? "accepted" : "failed");
         nextReportTick = now + armNsToTicks(30000000000ULL);
     }
@@ -600,6 +615,7 @@ static void PunchWakeThread(void *arg)
 {
     (void)arg;
 
+    u32 failedCheckIns = 0;
     while (true)
     {
         if (PunchWake_IsTemporarilySuspended())
@@ -654,10 +670,12 @@ static void PunchWakeThread(void *arg)
                 bool ok = DirectCycle(g_directGeneration ? 1 : 0);
                 if (!ok)
                     g_directGeneration = 0;
+                failedCheckIns = ok ? 0 : failedCheckIns + 1;
                 SetSnapshot(ok ? HostingState_Registered : HostingState_Error,
                             ok ? NULL : "Authenticated hosting unavailable");
             }
-            for (u32 waited = 0; waited < REFRESH_INTERVAL_MS; waited += POLL_MS)
+            const u32 interval = failedCheckIns && failedCheckIns <= FAST_RETRIES ? RETRY_INTERVAL_MS : REFRESH_INTERVAL_MS;
+            for (u32 waited = 0; waited < interval; waited += POLL_MS)
             {
                 svcSleepThread(POLL_MS * 1000000ULL);
                 if (PunchWake_IsTemporarilySuspended() || atomic_load(&g_serverChanged) ||
@@ -812,7 +830,7 @@ void PunchWake_GetServer(char *out, size_t outSize)
 
     // PunchWake_Start never ran (no punch_wake.txt on this console), so g_relayHost is empty -
     // this used to report ":0", which the NRO took as the server and then pointed its footer
-    // probe and Connect at nothing (, .198). Report the server PunchProbe loaded
+    // probe and Connect at nothing. Report the server PunchProbe loaded
     // (server.txt or the built-in default), or an empty string if there is none.
     char host[64], id[32], pw[64];
     u16 port = 0;

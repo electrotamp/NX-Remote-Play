@@ -927,7 +927,7 @@ extern "C" bool UnifiedLayersReadFrame(void *pixels, size_t capacity, uint64_t *
     {
         wait_max = wait_ns;
     }
-    if (n_frames % 240 == 0)
+    if (n_frames % 3600 == 0)
     {
         ams::mitm::applet::LogLine(
             "layers: %llu frames (synced %llu, idle %llu, retried %llu, unknown-age skips %llu, foreign slot %llu); copy+deswizzle avg %llu max %llu us; deswizzle avg %llu max %llu us (split %llu); raw copy avg %llu max %llu us; wait avg %llu max %llu us; attach avg %llu max %llu us; total avg %llu max %llu us; overlay seen %llu (frames from the screenshot source while it was up %llu); unstable overlay picks %llu; vi copies discarded %llu; scans %llu; failures %llu; fallbacks %llu",

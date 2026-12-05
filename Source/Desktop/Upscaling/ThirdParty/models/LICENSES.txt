@@ -1,0 +1,87 @@
+Neural upscaling models shipped with NX Remote Play (desktop). The .onnx files are the original weights converted to ONNX
+FP16 with an input of any picture size (ThirdParty/models/convert_models.py); no retraining or other change.
+
+1) realesr_animevideov3_x2_fp16.onnx
+   Real-ESRGAN "realesr-animevideov3" weights, https://github.com/xinntao/Real-ESRGAN (release v0.2.5.0). The network enlarges 4x;
+   the converted model adds a 2x2 average so the output is exactly 2x. License: BSD 3-Clause, reproduced below.
+
+2) nomosuni_compact_multijpg_x2_fp16.onnx
+   "2xNomosUni_compact_multijpg_ldl" by Philip Hofmann, https://huggingface.co/Phips/2xNomosUni_compact_multijpg_ldl
+   License: Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/
+   Changes: converted to ONNX FP16, input of any picture size.
+
+3) hfa2k_avc_compact_x2_fp16.onnx
+   "2xHFA2kAVCCompact" by Philip Hofmann, https://huggingface.co/Phips/2xHFA2kAVCCompact
+   License: Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/
+   Changes: converted to ONNX FP16, input of any picture size.
+
+The models run with ONNX Runtime and DirectML (Microsoft, MIT licence): see LICENSE-ONNXRUNTIME.txt and ThirdPartyNotices-ONNXRUNTIME.txt.
+
+----- Real-ESRGAN license (BSD 3-Clause) -----
+BSD 3-Clause License
+
+Copyright (c) 2021, Xintao Wang
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+----- Distilled models (made for this project) -----
+
+distilled_*_u8_x2.onnx
+   Small SRVGGNetCompact networks trained by this project to imitate the larger "2xNomosUni_compact_multijpg_ldl" network (item 2 above,
+   CC BY 4.0, Philip Hofmann) on 720p crops of three Blender Foundation films. The weights are released under Creative Commons
+   Attribution 4.0 International (https://creativecommons.org/licenses/by/4.0/) with the credits below. Training and export scripts:
+   distill_prep_frames.py, distill_train_student.py, distill_export_student.py (this folder).
+   Teacher: "2xNomosUni_compact_multijpg_ldl" by Philip Hofmann, https://huggingface.co/Phips/2xNomosUni_compact_multijpg_ldl (CC BY 4.0).
+   Training pictures (CC BY 3.0, https://creativecommons.org/licenses/by/3.0/):
+     "Tears of Steel", (c) Blender Foundation | mango.blender.org
+     "Big Buck Bunny", (c) Blender Foundation | www.bigbuckbunny.org
+     "Sintel" (trailer), (c) Blender Foundation | www.sintel.org
+   No picture from these films is included in the program; they were only used to train the networks.
+
+----- Game-trained models (made for this project; licence NOT yet decided, not for release) -----
+
+game_fast_u8_x2.onnx, game_balanced_u8_x2.onnx, game_lite_u8_x2.onnx, game_tiny_u8_x2.onnx,
+game_12x4_u8_x2.onnx, game_20x6_u8_x2.onnx, game_28x7_u8_x2.onnx, game_40x8_u8_x2.onnx, game_56x10_u8_x2.onnx
+   Small SRVGGNetCompact networks trained by this project to imitate Real-ESRGAN "realesr-animevideov3" (item 1 above, BSD 3-Clause)
+   on 720p frames recorded from free games, clean and after H.264 compression, plus the three Blender Foundation films credited above.
+   Training and export scripts: distill_game_prep_frames.py, distill_game_train_student.py, distill_export_student.py (this folder).
+   Training pictures were recorded from:
+     Xonotic 0.8.6, (c) Team Xonotic and contributors, https://xonotic.org (GPL version 3 or later)
+     0 A.D. 0.28.0, (c) Wildfire Games and contributors, https://play0ad.com (art: Creative Commons Attribution-ShareAlike 3.0)
+     SuperTuxKart 1.5, (c) the SuperTuxKart team and contributors, https://supertuxkart.net (assets under free licences, see its Licensing page)
+   No picture from these games or films is included in the program; they were only used to train the networks.
+   The licence these weights are released under has not been chosen yet. Until it is, these four files are for internal testing only.
+----- Frame interpolation (RIFE) -----
+
+rife_v4.25_lite_motion.onnx
+   RIFE 4.25 lite, Practical-RIFE, https://github.com/hzwer/Practical-RIFE, MIT License, Copyright (c) 2021 hzwer.
+   Weights: the "4.25.lite" download linked from that project's README (stated there to be under the same MIT licence).
+   Changes: converted to ONNX by convert_rife.py (this folder): bytes in, any picture size (padded inside to a multiple of 128),
+   FP16 network with FP32 warps; then make_rife_motion.py (this folder) ends the network at its final motion and blend weight
+   instead of the picture, so the app does the last warp and blend on the full-size pictures. The network definition in
+   convert_rife.py is reproduced from the download's IFNet_HDv3.py.
+   MIT License text: LICENSE-RIFE.txt (this folder), copied from the Practical-RIFE repository.

@@ -3,6 +3,7 @@
 #include "ipc.h"
 #include "../modes/defines.h"
 #include "../modes/PunchWake.h"
+#include "../modes/Viewers.h"
 #include "../core.h"
 #include "../util.h"
 
@@ -170,6 +171,87 @@ static bool HandleCommand(const Request *req)
         server[sizeof(server) - 1] = 0;
         // Nonzero result = rejected (malformed host:port); nothing was changed.
         WriteResponseToTLS(PunchWake_SetServer(server) ? 0 : ERR_IPC_INVSIZE);
+        return false;
+    }
+    case CMD_GET_VIEWER: {
+        u32 slot = 0;
+        if (!ReadPayload(req, &slot, sizeof(slot)))
+        {
+            WriteResponseToTLS(ERR_IPC_INVSIZE);
+            return false;
+        }
+        ViewerInfo info;
+        Viewers_Info((int)slot, &info);
+        WritePayloadResponseToTLS(0, &info, sizeof(info));
+        return false;
+    }
+    case CMD_KICK_VIEWER: {
+        u32 slot = 0;
+        if (!ReadPayload(req, &slot, sizeof(slot)))
+        {
+            WriteResponseToTLS(ERR_IPC_INVSIZE);
+            return false;
+        }
+        WriteResponseToTLS(Viewers_Kick((int)slot) ? 0 : ERR_IPC_INVALID_REQUEST);
+        return false;
+    }
+    case CMD_SET_VIEWER_PERMS: {
+        struct
+        {
+            u32 slot, flags;
+        } in = {0};
+        if (!ReadPayload(req, &in, sizeof(in)))
+        {
+            WriteResponseToTLS(ERR_IPC_INVSIZE);
+            return false;
+        }
+        WriteResponseToTLS(Viewers_SetPermissions((int)in.slot, in.flags) ? 0 : ERR_IPC_INVALID_REQUEST);
+        return false;
+    }
+    case CMD_NRO_FRONT: {
+        u32 front = 0;
+        if (!ReadPayload(req, &front, sizeof(front)))
+        {
+            WriteResponseToTLS(ERR_IPC_INVSIZE);
+            return false;
+        }
+        Viewers_NroFront(front != 0);
+        WriteResponseToTLS(0);
+        return false;
+    }
+    case CMD_SET_VIEWER_TRUST: {
+        struct
+        {
+            u32 slot, on;
+        } in = {0};
+        if (!ReadPayload(req, &in, sizeof(in)))
+        {
+            WriteResponseToTLS(ERR_IPC_INVSIZE);
+            return false;
+        }
+        WriteResponseToTLS(Viewers_SetTrusted((int)in.slot, in.on != 0) ? 0 : ERR_IPC_INVALID_REQUEST);
+        return false;
+    }
+    case CMD_GET_TRUSTED: {
+        u32 index = 0;
+        if (!ReadPayload(req, &index, sizeof(index)))
+        {
+            WriteResponseToTLS(ERR_IPC_INVSIZE);
+            return false;
+        }
+        TrustedInfo info;
+        Viewers_TrustedInfo(index, &info);
+        WritePayloadResponseToTLS(0, &info, sizeof(info));
+        return false;
+    }
+    case CMD_FORGET_TRUSTED: {
+        char key[TRUSTED_INFO_KEY_SIZE] = {0};
+        if (!ReadPayload(req, key, TRUSTED_INFO_KEY_SIZE - 1))
+        {
+            WriteResponseToTLS(ERR_IPC_INVSIZE);
+            return false;
+        }
+        WriteResponseToTLS(Viewers_ForgetTrusted(key) ? 0 : ERR_IPC_INVALID_REQUEST);
         return false;
     }
     default:

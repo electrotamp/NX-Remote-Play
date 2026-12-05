@@ -35,6 +35,8 @@ internal sealed class BridgeInputArbiter : IAsyncDisposable, IInputSink
     internal bool RemoteHasControl => Volatile.Read(ref remote) is not null;
     internal bool GrantedTo(string participant) => Volatile.Read(ref remote) == participant;
     public bool SupportsInput => !disposed && target.SupportsInput;
+    public bool TakesPadRelease => !disposed && target.TakesPadRelease;
+    static bool IsPadRelease(byte[] packet) => packet.Length == 5 && packet[0] == PadRelease.PacketType;
 
     // The arbiter owns `log` and disposes it with itself.
     internal BridgeInputArbiter(IInputSink target, Func<long>? clock = null, InputFlowLog? log = null)
@@ -104,6 +106,8 @@ internal sealed class BridgeInputArbiter : IAsyncDisposable, IInputSink
         {
             if (disposed) return;
             if (remote is not null) { log?.Ignored(); return; }
+            // "Controller: Off": the pad gives its player place back like any viewer's; it takes one again on its next press.
+            if (IsPadRelease(packet)) { localPadActive = false; if (target.TakesPadRelease) await Out(packet); return; }
             bool wasLocalActive = localPadActive || localHomeActive || localTouchActive;
             if (packet.Length == 17 && packet[0] == 2)
                 localPadActive = BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(1)) != 0 ||
@@ -147,10 +151,17 @@ internal sealed class BridgeInputArbiter : IAsyncDisposable, IInputSink
         bool valid = packet.Length == 17 && packet[0] == 2 && BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(1)) <= 65535 ||
             packet.Length == 5 && (packet[0] <= 1 && BinaryPrimitives.ReadUInt16LittleEndian(packet.AsSpan(1)) <= 1279 && BinaryPrimitives.ReadUInt16LittleEndian(packet.AsSpan(3)) <= 719 ||
             packet[0] == 3 && packet[1] <= 1 && packet[2] == 0 && packet[3] == 0 && packet[4] == 0);
-        if (!valid) return false;
+        if (!valid && !(IsPadRelease(packet) && packet[1] == 0 && packet[2] == 0 && packet[3] == 0 && packet[4] == 0)) return false;
         await writes.WaitAsync(lifetime.Token);
         try
         {
+            if (IsPadRelease(packet))
+            {
+                // A viewer turned its controller off (only sent after this host announced it): its pad gives the place back.
+                nativePad = PunchController.Packet(0, 0, 0, 0, 0);
+                if (!disposed && target.TakesPadRelease) await Out(packet);
+                return true;
+            }
             if (!disposed && !nativeActive) log?.Event("native_active");
             if (!disposed) nativeActive = true;
             if (!disposed && remote is null)

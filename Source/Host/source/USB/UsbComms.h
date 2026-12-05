@@ -29,6 +29,9 @@ Result usbSerialInitialize(const UsbSerialInitializationInfo *info);
 /// Exits usbComms.
 void usbSerialExit(void);
 
+/// True when a transfer fault has closed an endpoint; only usbSerialExit() + usbSerialInitialize() reopens it.
+bool usbSerialFenced(void);
+
 /// Read data with the default interface.
 size_t usbSerialRead(void *buffer, size_t size, u64 timeout);
 

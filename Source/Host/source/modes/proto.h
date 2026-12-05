@@ -58,12 +58,20 @@ typedef struct
     // NXRP: non-zero when this session was offered UDP video (value sent in
     // MemoryPools.ApplicationSize, see UdpmVideo.h). Set by the stream handshake, not ProtoHandshake.
     uint64_t UdpOffer;
+    // NXRP: the device-key challenge sent in response bytes 56..71 (net/device_key.h); zero when none was sent.
+    uint8_t KeyChallenge[16];
 } ProtoParsedHandshake;
 
 enum ProtoMetaFlags // 8 bits
 {
     ProtoMeta_Video = (1 << 0),
     ProtoMeta_Audio = (1 << 1),
+};
+
+enum ProtoMetaVideoFlags // 8 bits
+{
+    // USB sessions only: a regular or OLED console runs in standard docked mode (omm policy console) while the session lasts
+    ProtoMetaVideo_DockedPicture = (1 << 3),
 };
 
 enum ExtraFeatureFlags // 8 bits
