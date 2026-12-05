@@ -2,6 +2,7 @@
 #include <switch.h>
 #include <stdbool.h>
 #include "../capture.h"
+#include "ViewersWire.h"
 
 // Each network viewer has its own video queue, audio cursor, socket and controller slot.
 // The encoder submits video directly to the viewer queues.
@@ -19,6 +20,7 @@ typedef enum
 typedef struct Viewer Viewer;
 
 void Viewers_Init(void); // installs the socket send hook; safe to call more than once
+void Viewers_LoadConfig(FsFileSystem *sd);
 int Viewers_Max(void);
 
 // ---- session places -------------------------------------------------------------------------------
@@ -36,6 +38,31 @@ void Viewers_PunchPhaseDone(Viewer *v); // the punch attempt got its peer (or ga
 bool Viewers_PunchWaiting(void);        // some punch attempt is still waiting for a connector
 int Viewers_Count(void);                // places in use (waiting + streaming)
 int Viewers_Slot(const Viewer *v);
+
+// ---- who is connected --------------------------------------------------------------------------------------
+// Wire struct of CMD_GET_VIEWERS (modes/ViewersWire.h, shared with the NRO).
+// Fills out for this slot (present = 0 when nobody is streaming there).
+void Viewers_Info(int slot, ViewerInfo *out);
+// Ends the session in this slot and refuses the same network address for KICK_COOLDOWN_SECONDS. False when the slot is not streaming.
+bool Viewers_Kick(int slot);
+// True when this connection comes from an address that was kicked a moment ago (checked before the handshake answers).
+bool Viewers_OriginRefused(int socket);
+// A viewer's own name message arrived (raw bytes as sent; cleaned here).
+void Viewers_SetName(Viewer *v, const u8 *name, u32 length);
+// The NRO's Viewers screen: VIEWER_FLAG_NO_CONTROLS / VIEWER_FLAG_NO_HOME for the viewer in this slot, remembered by its
+// device ID (or name) for its next visit. False when the slot is not streaming.
+bool Viewers_SetPermissions(int slot, u32 flags);
+// The NRO reports it is (or is no longer) the app in front; while it is, and for up to 3 s after its last report, no
+// viewer's controller, touch or HOME input reaches the console. The Lite's own controls are not affected.
+void Viewers_NroFront(bool front);
+bool Viewers_NroFrontBlocking(void);
+// Device keys and trusted devices (net/device_key.h). The handshake's challenge is set before input starts.
+void Viewers_SetChallenge(Viewer *v, const u8 *challenge);
+// The NRO's Trust toggle: only for a viewer that proved its key this session. False otherwise.
+bool Viewers_SetTrusted(int slot, bool on);
+void Viewers_TrustedInfo(u32 index, TrustedInfo *out);
+// key: NUL-terminated 32-hex key ID. False when it was not in the list.
+bool Viewers_ForgetTrusted(const char *key);
 
 // Thread storage for the viewer's own session thread (the caller launches it with LaunchThread).
 Thread *Viewers_Thread(Viewer *v);

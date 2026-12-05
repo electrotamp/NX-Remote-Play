@@ -1,10 +1,13 @@
 #include "applet_mitm_log.hpp"
+#include "applet_mitm_sm.hpp"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <switch/services/set.h>
 #include <switch/services/spl.h>
+#include <switch/services/time.h>
 
 namespace ams::mitm::applet
 {
@@ -15,11 +18,13 @@ namespace
 {
 
 const char *LogPath = "sdmc:/config/nxremoteplay/host_log.txt";
+const char *LogPrevPath = "sdmc:/config/nxremoteplay/host_log.prev.txt";
+const char *LogPrev2Path = "sdmc:/config/nxremoteplay/host_log.prev2.txt";
 const char *LastPath = "sdmc:/config/nxremoteplay/host_last.txt";
-/* a release install logs into its config folder, and stops at
- * 4 MB - a test run's log is read the same day; a user's can run
- * for weeks of boots without anyone looking */
-constexpr s64 ReleaseLogCap = 4 * 1024 * 1024;
+/* The log of the current boot and of the two before it are kept. A boot's log stops at this size, with a closing
+ * line saying so; the lines are events only, so a long session stays far below it. */
+constexpr s64 SessionLogCap = 300 * 1024 * 1024;
+constinit bool g_log_full = false;
 constinit os::SdkMutex g_lock;
 constinit bool g_ready = false;
 /* held in memory while a teardown races an applet - each
@@ -58,13 +63,88 @@ void AppendToLog(const char *data, size_t n)
     }
     s64 size = 0;
     static_cast<void>(fs::GetFileSize(std::addressof(size), f));
-    if (size > ReleaseLogCap)
+    if (size + static_cast<s64>(n) > SessionLogCap)
     {
+        if (!g_log_full)
+        {
+            g_log_full = true;
+            static constexpr char Closing[] = "logger: this boot's log reached its size limit, no more lines are kept\n";
+            static_cast<void>(fs::WriteFile(f, size, Closing, sizeof(Closing) - 1, fs::WriteOption::Flush));
+        }
         fs::CloseFile(f);
         return;
     }
     static_cast<void>(fs::WriteFile(f, size, data, n, fs::WriteOption::Flush));
     fs::CloseFile(f);
+}
+
+/* Every log line starts with the local date and time. The clock is read from the time service now and then (never
+ * held open), and a line's time is the last reading plus the ticks since. */
+constinit bool g_clock_valid = false;
+constinit u64 g_clock_seconds = 0;
+constinit u64 g_clock_tick_ns = 0;
+
+bool ReadLocalClock(u64 *seconds)
+{
+    SmUse sm;
+    if (R_FAILED(timeInitialize()))
+    {
+        return false;
+    }
+    const bool ok = R_SUCCEEDED(timeGetCurrentTime(TimeType_LocalSystemClock, seconds)) ||
+                    R_SUCCEEDED(timeGetCurrentTime(TimeType_UserSystemClock, seconds));
+    /* the clock runs in UTC; the calendar rule adds the console's time zone and daylight saving offset */
+    TimeCalendarTime calendar = {};
+    TimeCalendarAdditionalInfo info = {};
+    if (ok && R_SUCCEEDED(timeToCalendarTimeWithMyRule(*seconds, &calendar, &info)))
+    {
+        *seconds += static_cast<s64>(info.offset);
+    }
+    timeExit();
+    return ok;
+}
+
+/* g_lock held by the caller */
+void FormatClock(char *out, size_t size, u64 now_ns)
+{
+    if (!g_clock_valid)
+    {
+        std::snprintf(out, size, "no-clock           ");
+        return;
+    }
+    const time_t t = static_cast<time_t>(g_clock_seconds + (now_ns - g_clock_tick_ns) / UINT64_C(1000000000));
+    struct tm tm = {};
+    gmtime_r(&t, &tm);
+    std::snprintf(out, size, "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/* returns whether the clock is valid afterwards */
+bool RefreshClock()
+{
+    u64 seconds = 0;
+    if (!ReadLocalClock(&seconds))
+    {
+        return g_clock_valid;
+    }
+    const u64 tick_ns = armTicksToNs(armGetSystemTick());
+    s64 correction = 0;
+    {
+        std::scoped_lock lk(g_lock);
+        if (g_clock_valid)
+        {
+            const u64 expected = g_clock_seconds + (tick_ns - g_clock_tick_ns) / UINT64_C(1000000000);
+            correction = static_cast<s64>(seconds) - static_cast<s64>(expected);
+        }
+        g_clock_seconds = seconds;
+        g_clock_tick_ns = tick_ns;
+        g_clock_valid = true;
+    }
+    if (correction > 2 || correction < -2)
+    {
+        LogLine("clock: corrected by %lld s", static_cast<long long>(correction));
+    }
+    return true;
 }
 
 void WriteWhole(const char *path, const char *data, size_t len)
@@ -242,12 +322,32 @@ void LogFlush()
 
 namespace
 {
+constexpr u32 ClockRetryTicks = 50;     /* 5 s while the time service has not answered yet */
+constexpr u32 ClockRefreshTicks = 6000; /* 10 min, to follow corrections of the console clock */
+
+/* Lines go to the SD card once a second (each write is an open, a flushed write and a close through fs, which a game
+ * loading assets also needs); a breadcrumb, or a queue past half full, goes at once. */
+bool FlushNow()
+{
+    std::scoped_lock lk(g_lock);
+    return g_pending_mark_len != 0 || g_pending_log_len > sizeof(g_pending_log) / 2 ||
+           g_pending_support_len > sizeof(g_pending_support) / 2;
+}
+
 void LogWriter(void *)
 {
-    for (;;)
+    u32 next_clock_tick = 0;
+    for (u32 tick = 0;; ++tick)
     {
+        if (tick >= next_clock_tick)
+        {
+            next_clock_tick = tick + (RefreshClock() ? ClockRefreshTicks : ClockRetryTicks);
+        }
         os::SleepThread(TimeSpan::FromMilliSeconds(100));
-        LogFlush();
+        if (tick % 10 == 0 || FlushNow())
+        {
+            LogFlush();
+        }
     }
 }
 } // namespace
@@ -261,10 +361,12 @@ void LogInit()
     }
     static_cast<void>(fs::CreateDirectory("sdmc:/config"));
     static_cast<void>(fs::CreateDirectory("sdmc:/config/nxremoteplay"));
-    /* the previous boot's log and breadcrumb are kept beside (host_log.prev.txt, host_last.prev.txt): after a
-     * crash or a hang the console is rebooted, and the boot that went wrong is the one wanted */
-    static_cast<void>(fs::DeleteFile("sdmc:/config/nxremoteplay/host_log.prev.txt"));
-    static_cast<void>(fs::RenameFile(LogPath, "sdmc:/config/nxremoteplay/host_log.prev.txt"));
+    /* the logs of the two boots before this one are kept beside it (host_log.prev.txt, host_log.prev2.txt), and the
+     * previous breadcrumb: after a crash or a hang the console is rebooted, and the boot that went wrong is the one
+     * wanted, even after a second restart */
+    static_cast<void>(fs::DeleteFile(LogPrev2Path));
+    static_cast<void>(fs::RenameFile(LogPrevPath, LogPrev2Path));
+    static_cast<void>(fs::RenameFile(LogPath, LogPrevPath));
     static_cast<void>(fs::DeleteFile("sdmc:/config/nxremoteplay/host_last.prev.txt"));
     static_cast<void>(fs::RenameFile(LastPath, "sdmc:/config/nxremoteplay/host_last.prev.txt"));
     /* truncate */
@@ -307,8 +409,11 @@ void LogLine(const char *fmt, ...)
     }
 
     char line[512];
-    const u64 ms = armTicksToNs(armGetSystemTick()) / UINT64_C(1000000);
-    int n = std::snprintf(line, sizeof(line), "[%6llu.%03llu] ", static_cast<unsigned long long>(ms / 1000),
+    const u64 now_ns = armTicksToNs(armGetSystemTick());
+    const u64 ms = now_ns / UINT64_C(1000000);
+    char clock[32];
+    FormatClock(clock, sizeof(clock), now_ns);
+    int n = std::snprintf(line, sizeof(line), "%s [%6llu.%03llu] ", clock, static_cast<unsigned long long>(ms / 1000),
                           static_cast<unsigned long long>(ms % 1000));
     const int pre = n;
 
@@ -500,6 +605,19 @@ extern "C" void NetworkSupportLine(const char *fmt, ...)
     va_end(args);
     if (n >= 0)
         SupportLine("network: %s", line);
+}
+
+// Why the picture stalled (screenshot-source stage times) also goes to the SD support log, so Export logs can
+// answer stall questions; shows as "capture: <line>".
+extern "C" void CaptureSupportLine(const char *fmt, ...)
+{
+    char line[192];
+    std::va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    if (n >= 0)
+        SupportLine("capture: %s", line);
 }
 
 extern "C" void UnifiedSupportLine(const char *line)

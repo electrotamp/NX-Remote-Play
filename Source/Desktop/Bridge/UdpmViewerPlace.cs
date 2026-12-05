@@ -17,7 +17,7 @@ namespace NxRemotePlay.Client.Bridge;
 // then sends UDPM Hello datagrams from its UDP socket; once one arrives from the TCP peer's IP with the right token,
 // every video wire packet (18-byte header + payload) leaves as one UDPM frame. Audio, input and control stay on TCP.
 // No Hello within the bind window -> the viewer simply keeps TCP video. Not implemented here (the Switch has them): the
-// UDP rendezvous/NAT key capability and receiver-driven rate control (the encoder is on the Switch, behind USB).
+// UDP rendezvous/NAT key capability. Receiver-driven rate control acts on this viewer's stream (ViewerRates).
 internal sealed class UdpmViewerPlace : IAsyncDisposable
 {
     internal const ulong OfferBit = 1UL << 63;
@@ -47,6 +47,9 @@ internal sealed class UdpmViewerPlace : IAsyncDisposable
         long lastHeard;
         internal uint Nacks, KeyframeRequests, Hellos, FeedbackReports;
         internal UdpmWire.Feedback Last;
+        // The viewer's delay reports and keyframe requests, for its own rate and stream (set by the forwarder).
+        internal Action<UdpmWire.Congestion>? Delay;
+        internal Action? KeyframeAsked;
         internal Session(UdpmViewerPlace owner, uint token, IPAddress peer)
         {
             this.owner = owner; Token = token; PeerAddress = peer; lastHeard = Environment.TickCount64;
@@ -173,8 +176,14 @@ internal sealed class UdpmViewerPlace : IAsyncDisposable
         }
         if (!s.IsBound || !from.Address.Equals(s.PeerAddress)) return;
         if (type == UdpmWire.TypeNack && UdpmWire.TryReadNack(d, s.Token, out var nack)) { s.Sender.HandleNack(nack); s.Nacks++; }
-        else if (type == UdpmWire.TypeKeyframeRequest && UdpmWire.TryReadKeyframeRequest(d, s.Token, out _)) s.KeyframeRequests++; // the encoder is on the Switch: next IDR serves it
+        else if (type == UdpmWire.TypeKeyframeRequest && UdpmWire.TryReadKeyframeRequest(d, s.Token, out _))
+        {
+            s.KeyframeRequests++;
+            if (s.KeyframeAsked is { } asked) asked(); // the console's stream or this viewer's copy
+            else NxRemotePlay.Client.Bridge.KeyframeRequests.Request("viewer asked");
+        }
         else if (type == UdpmWire.TypeFeedback && UdpmWire.TryReadFeedback(d, s.Token, out var fb)) { s.Last = fb; s.FeedbackReports++; }
+        else if (type == UdpmWire.TypeCongestion && UdpmWire.TryReadCongestion(d, s.Token, out var congestion)) s.Delay?.Invoke(congestion);
         else return;
         s.Heard();
     }

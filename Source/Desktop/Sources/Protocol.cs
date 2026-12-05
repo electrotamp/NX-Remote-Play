@@ -141,6 +141,13 @@ namespace NxRemotePlay.Client.Sources
             set => SetBit(ref VideoFlags, 1, value);
         }
 
+        // USB sessions only (console host modes/proto.h ProtoMetaVideo_DockedPicture): the console runs in standard docked mode
+        public bool DockedPicture
+        {
+            get => GetBit(VideoFlags, 3);
+            set => SetBit(ref VideoFlags, 3, value);
+        }
+
         // Requires protocol version 3
         public bool TurnOffConsoleScreen
         {
@@ -337,6 +344,7 @@ namespace NxRemotePlay.Client.Sources
             req.UseNalHashes = Options.UseNALReplay;
             req.UseNalHashesOnlyForKeyframes = Options.UseNALReplayOnlyOnKeyframes;
             req.InjectPPSSPS = true;
+            req.DockedPicture = this is UsbStreamingSource && Options.UsbDockedPicture;
 
             req.IsVideoPacket = StreamProduced is StreamKind.Both or StreamKind.Video;
             req.IsAudioPacket = StreamProduced is StreamKind.Both or StreamKind.Audio;

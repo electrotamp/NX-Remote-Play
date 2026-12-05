@@ -31,7 +31,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$PinnedAtmosphere = '6b0c077b4c608a3a2ee712b8dc35fee87ceb62e8'   # the Atmosphere release the host was tested with
+$PinnedAtmosphere = '4e3f37038d9e82dde7054897213ab32b2ecf651f'   # Atmosphere 1.12.2, the release the host was built and tested with (1.12.1 aborts on 23.5.0)
 $PinnedLibnx = '20cbcfd90567f7bf84df7725f27e345e2164fa6b'        # first libnx with the 23.0.0 calls Atmosphere needs at that commit
 $SwitchPackages = 'switch-dev switch-ffmpeg switch-glfw switch-mesa switch-curl switch-zlib switch-libdrm_nouveau switch-pkg-config'
 

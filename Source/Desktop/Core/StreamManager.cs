@@ -26,6 +26,8 @@ namespace NxRemotePlay.Client.Core
         public bool HasAudio => Kind is StreamKind.Audio or StreamKind.Both;
 
         public bool TurnOffConsoleScreen = false;
+        // USB only: a regular or OLED console switches to standard docked mode while streamed (1080p, docked clocks, screen off)
+        public bool UsbDockedPicture = true;
 
         public StreamingOptions Clone()
         {
@@ -35,7 +37,8 @@ namespace NxRemotePlay.Client.Core
                 AudioBatching = AudioBatching,
                 UseNALReplay = UseNALReplay,
                 UseNALReplayOnlyOnKeyframes = UseNALReplayOnlyOnKeyframes,
-                TurnOffConsoleScreen = TurnOffConsoleScreen
+                TurnOffConsoleScreen = TurnOffConsoleScreen,
+                UsbDockedPicture = UsbDockedPicture
             };
         }
     }

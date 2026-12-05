@@ -22,10 +22,12 @@ namespace NxRemotePlay.Client.GUI
         internal readonly VideoPlayer? Video;
         internal readonly PlayerManager Manager;
         public bool HasDecodedFrame { get; private set; }
+        long recordedUpdate = -1;
 
         readonly FramerateCounter fps = new();
 
         SDL_Rect DisplayRect = new SDL_Rect();
+        public (int Width, int Height) ShownSize => (DisplayRect.w, DisplayRect.h);
         int RotationQuarterTurns = 0;
         // Where the picture may be drawn inside the window (0 width = the whole window, as the legacy player).
         int viewX, viewY, viewW, viewH;
@@ -166,12 +168,18 @@ namespace NxRemotePlay.Client.GUI
 
             if (RotationQuarterTurns == 0)
             {
-                if (GlUpscaler.TryDraw(Program.SdlCtx.RendererHandle, Video.TargetTexture, DisplayRect, Program.SdlCtx.DpiScale, StreamInfo.VideoWidth, StreamInfo.VideoHeight)) return;
-                SDL_RenderCopy(Program.SdlCtx.RendererHandle, Video.TargetTexture, ref Video.TargetTextureSize, ref DisplayRect);
+                if (!Upscaling.UpscaleEngine.TryDraw(Program.SdlCtx.RendererHandle, Video.TargetTexture, DisplayRect, Program.SdlCtx.DpiScale, Video.TargetTextureSize.w, Video.TargetTextureSize.h, Video.TextureUpdates))
+                    SDL_RenderCopy(Program.SdlCtx.RendererHandle, Video.TargetTexture, ref Video.TargetTextureSize, ref DisplayRect);
             }
             else
             {
                 SDL_RenderCopyEx(Program.SdlCtx.RendererHandle, Video.TargetTexture, ref Video.TargetTextureSize, ref DisplayRect, RotationQuarterTurns * 90, IntPtr.Zero, SDL_RendererFlip.SDL_FLIP_NONE);
+            }
+            // once per stream picture: the window is redrawn more often than that on a fast monitor
+            if (HasDecodedFrame && Video.TextureUpdates != recordedUpdate && Targets.FileOutput.Mp4ShownVideoTarget.Current is { } recording)
+            {
+                recordedUpdate = Video.TextureUpdates;
+                recording.Capture(Program.SdlCtx.RendererHandle, DisplayRect);
             }
         }
 

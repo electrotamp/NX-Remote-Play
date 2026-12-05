@@ -10,6 +10,7 @@
 #include "UI/Image.hpp"
 #include "ipc.h"
 #include "Network/UpdateCheck.hpp"
+#include "Network/Announcements.hpp"
 #include "Network/RendezvousClient.hpp"
 
 #include "Scenes/Scenes.hpp"
@@ -193,6 +194,7 @@ static int RunApp()
     // Stop connector workers before releasing resources and the NRO address space.
     Network::Rendezvous::Connector::Shutdown();
     Network::UpdateCheck::Join();
+    Network::Announcements::Join();
     UI::Exit();
     Platform::Exit();
     return EXIT_SUCCESS;

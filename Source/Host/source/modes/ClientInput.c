@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ClientInput.h"
+#include "../net/pad_release.h"
 
 // Support-log line (defined in nxrp_video/applet_mitm_log.cpp, extern "C"); shows as "controllers: <line>" in
 // support.txt.
@@ -407,6 +408,13 @@ bool ClientInputApplySlot(int slot, const u8 *packet, size_t size)
         ApplyHomeState(slot, (packet[1] & 1) != 0);
     else if (size == TOUCH_PACKET_SIZE && packet[0] <= 1)
         ApplyTouchPacket(slot, packet);
+    else if (size == TOUCH_PACKET_SIZE && packet[0] == PR_PACKET_TYPE)
+    {
+        // The viewer turned its controller off: free its player place. HOME (if held from the menu) and the touchscreen
+        // are left alone; the next controller packet attaches a pad again.
+        g_pads[slot].haveLastPad = false;
+        ReleaseControllerPad(slot);
+    }
     else
         ok = false;
     mutexUnlock(&g_inputMutex);
@@ -438,6 +446,46 @@ static void ReleaseSlotLocked(int slot)
     pad->homeReleasePending = false;
     pad->haveLastPad = false;
     ReleaseControllerPad(slot);
+}
+
+void ClientInputLetGo(int slot, int padLevel, bool home)
+{
+    if (slot < 0 || slot >= INPUT_SLOTS)
+        return;
+    mutexLock(&g_inputMutex);
+    PadSlot *pad = &g_pads[slot];
+    if (padLevel > 0 && g_touchActive && g_touchOwner == slot)
+    {
+        hiddbgUnsetTouchScreenAutoPilotState();
+        g_touchActive = false;
+        g_touchMode = TouchMode_Idle;
+        g_touchOwner = -1;
+    }
+    if (padLevel == 2)
+    {
+        pad->haveLastPad = false;
+        ReleaseControllerPad(slot);
+    }
+    else if (padLevel == 1 && pad->padAttached)
+    {
+        struct input_message m = {0};
+        m.magic = INPUT_MSG_MAGIC;
+        m.con_count = 1;
+        m.con_type = 1; // Pro Controller, nothing pressed, sticks centred
+        if (pad->homeHeld && !pad->homeViaOverride)
+            m.keys |= HOME_KEY_BIT;
+        pad->lastPadBase = m;
+        pad->lastPadBase.keys = 0;
+        pad->haveLastPad = true;
+        ApplyRelayHidPlusStateSlot(slot, m);
+    }
+    if (home && pad->homeHeld)
+    {
+        pad->homeReleasePending = false;
+        pad->homeAppliedTick = 0; // no minimum-hold deferral: it is let go now
+        ApplyHomeState(slot, false);
+    }
+    mutexUnlock(&g_inputMutex);
 }
 
 void ClientInputReleaseSlot(int slot)

@@ -1,4 +1,4 @@
-﻿using ImGuiNET;
+﻿﻿﻿using ImGuiNET;
 using NxRemotePlay.Client.GUI;
 using System;
 using System.Collections.Generic;
@@ -30,6 +30,12 @@ internal sealed class PadNavigator
     public ushort ActiveVendor { get; private set; }
     // a controller button drove the interface in the last few seconds (rings are only drawn then, not for mouse users)
     public bool RecentlyUsed(double now) => now - lastAction < 10;
+    // when a controller button last drove the interface (it only changes when one does)
+    public double LastAction => lastAction;
+    // buttons the on-screen keyboard uses (X delete, Y shift, Start done), held right now and only while the controller belongs to the interface
+    public bool ButtonX { get; private set; }
+    public bool ButtonY { get; private set; }
+    public bool ButtonStart { get; private set; }
 
     public PadNavigator() { SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER); }
 
@@ -80,7 +86,7 @@ internal sealed class PadNavigator
         }
 
         var dir = new bool[4];   // up, down, left, right
-        bool a = false, b = false;
+        bool a = false, b = false, x = false, y = false, start = false;
         bool usable = driveApp && attached;
         if (usable)
         {
@@ -95,9 +101,13 @@ internal sealed class PadNavigator
             dir[3] = Button(SDL_GameControllerButton.SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || lx > T(3);
             a = Button(SDL_GameControllerButton.SDL_CONTROLLER_BUTTON_A);
             b = Button(SDL_GameControllerButton.SDL_CONTROLLER_BUTTON_B);
+            x = Button(SDL_GameControllerButton.SDL_CONTROLLER_BUTTON_X);
+            y = Button(SDL_GameControllerButton.SDL_CONTROLLER_BUTTON_Y);
+            start = Button(SDL_GameControllerButton.SDL_CONTROLLER_BUTTON_START);
         }
+        (ButtonX, ButtonY, ButtonStart) = (x, y, start);
 
-        bool fed = false;
+        bool fed = x || y || start;   // these buttons only matter to the on-screen keyboard, which needs a frame while they are held
         var io = ImGui.GetIO();
         var want = new HashSet<ImGuiKey>();
         if (usable && view is { WantsPadActions: true })

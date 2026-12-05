@@ -26,6 +26,7 @@ extern "C"
 {
 #endif
     void NetworkSupportLine(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+    void CaptureSupportLine(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #ifdef __cplusplus
 }
 #endif

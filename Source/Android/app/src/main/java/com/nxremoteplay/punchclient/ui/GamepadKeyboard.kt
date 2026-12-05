@@ -40,29 +40,81 @@ import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import kotlin.math.roundToInt
 
-// The app's own keyboard. The system (soft) keyboard is never used: a text field here is a
-// focusable box that
-// opens this keyboard when pressed (touch, A, Enter) and also takes typing from a physical
-// keyboard.
+// Text boxes. A tap opens Android's own keyboard; a controller (A, or Enter on a focused box)
+// opens the app's keyboard below, which the D-pad can drive. A focused box also takes typing from
+// a physical keyboard. While either keyboard is up the page moves up so the box stays in sight.
 //   Code    : letters + digits, always capitals (Session ID / Password).
 //   Address : letters, digits and the symbols used in web addresses (server name / IP[:port]).
-// Gamepad: D-pad moves, A types, X = delete, Y = shift, Start = done, B = close.
+//   Text    : letters in either case, digits, space and common punctuation (names).
+// App keyboard by gamepad: D-pad moves, A types, X = delete, Y = shift, Start = done, B = close.
 
 enum class KbKind {
     Code,
-    Address
+    Address,
+    Text
 }
 
+// Which keyboard a box is being typed with.
+enum class KbMode {
+    Pad,
+    System
+}
+
+// Lets one box hand typing on to the next (Session ID -> Password) with the same keyboard.
+class FieldLink {
+    internal var open: (KbMode?) -> Unit = {}
+}
+
+// Moves the page up so the box being typed in stays above whichever keyboard covers it.
+@Stable
+class KeyboardLift {
+    // Bottom of the active box in window pixels as if the page were not moved; 0 = none.
+    var fieldBottom by mutableIntStateOf(0)
+    // Height of the app's own keyboard while it is open.
+    var padHeight by mutableIntStateOf(0)
+    // How far the page is moved up right now.
+    var offset by mutableIntStateOf(0)
+}
+
+val LocalKeyboardLift = compositionLocalOf<KeyboardLift?> { null }
+
 private const val AddressSymbols = ".:/-_?=&#@%+~"
+private const val TextLeftSymbols = " .-_'"
+private const val TextRightSymbols = "!?&()"
 
 private fun accept(c: Char, kind: KbKind): Char? =
     when {
+        kind == KbKind.Text -> if (!c.isISOControl()) c else null
         c.code > 127 -> null
         kind == KbKind.Code -> if (c.isLetterOrDigit()) c.uppercaseChar() else null
         else -> if (c.isLetterOrDigit() || c in AddressSymbols) c else null
     }
 
+private fun filter(text: String, kind: KbKind, maxLen: Int): String =
+    text.mapNotNull { accept(it, kind) }.joinToString("").take(maxLen)
+
+private val ActivateKeys = listOf(Key.ButtonA, Key.Enter, Key.NumPadEnter, Key.DirectionCenter)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ControllerField(
     value: String,
@@ -73,14 +125,92 @@ internal fun ControllerField(
     modifier: Modifier = Modifier,
     centered: Boolean = true,
     placeholder: String = "",
-    openOnStart: Boolean =
-        false, // the keyboard comes up as soon as the field appears (a dialog that is only a text
-    // box)
-    onClosed: ((accepted: Boolean) -> Unit)? =
-        null, // keyboard closed: true = Done/Start, false = B / dismissed
+    // A keyboard comes up as soon as the box appears (a dialog that is only a text box): Android's
+    // after a touch, the app's after a controller.
+    openOnStart: Boolean = false,
+    // Keyboard closed: true = Done/Start, false = B / dismissed.
+    onClosed: ((accepted: Boolean) -> Unit)? = null,
+    // Move the page so the box stays above the keyboard (off inside dialogs, which Android moves).
+    keepVisible: Boolean = true,
+    link: FieldLink? = null,
+    // The box was typed full: the keyboard closes here and this decides what comes next.
+    onFull: ((KbMode?) -> Unit)? = null,
 ) {
-    var open by remember { mutableStateOf(openOnStart) }
-    val current by rememberUpdatedState(value)
+    val inputMode = LocalInputModeManager.current
+    var padOpen by remember { mutableStateOf(false) }
+    var systemActive by remember { mutableStateOf(false) }
+    val boxFocus = remember { FocusRequester() }
+    val textFocus = remember { FocusRequester() }
+    val softKeyboard = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
+    var textFocused by remember { mutableStateOf(false) }
+    val lift = if (keepVisible) LocalKeyboardLift.current else null
+    // Keys can arrive faster than the caller redraws with the new value; keep our own latest copy
+    // so a quick burst of typing or deleting never works from stale text.
+    val latest = remember { TextHolder(value) }
+    latest.text = value
+    var fieldValue by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    if (fieldValue.text != value) fieldValue = TextFieldValue(value, TextRange(value.length))
+
+    fun mode(): KbMode? = if (padOpen) KbMode.Pad else if (systemActive) KbMode.System else null
+    fun open(mode: KbMode?) {
+        when (mode) {
+            KbMode.Pad -> padOpen = true
+            KbMode.System -> systemActive = true
+            null -> runCatching { boxFocus.requestFocus() }
+        }
+    }
+    link?.open = ::open
+    fun change(next: String) {
+        val wasFull = latest.text.length >= maxLen
+        latest.text = next
+        onValueChange(next)
+        if (onFull != null && !wasFull && next.length >= maxLen) {
+            val mode = mode()
+            padOpen = false
+            // After the keyboard has closed: closing it hands focus back to this box, which would
+            // undo whatever the next step focuses.
+            scope.launch {
+                delay(150)
+                onFull(mode)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!openOnStart) return@LaunchedEffect
+        if (inputMode.inputMode == InputMode.Touch) systemActive = true else padOpen = true
+    }
+    // Android's keyboard: focus the text field once it can take focus (a dialog's window needs a
+    // moment), then show the keyboard.
+    LaunchedEffect(systemActive) {
+        if (!systemActive) return@LaunchedEffect
+        for (attempt in 1..20) {
+            delay(50)
+            runCatching { textFocus.requestFocus() }
+            if (textFocused) break
+        }
+        softKeyboard?.show()
+    }
+    // Swiping Android's keyboard away (or Back) ends typing in this box; focus stays on the box
+    // unless something else already took it.
+    val imeVisible = WindowInsets.isImeVisible
+    var imeSeen by remember { mutableStateOf(false) }
+    LaunchedEffect(imeVisible, systemActive) {
+        if (!systemActive) imeSeen = false
+        else if (imeVisible) imeSeen = true
+        else if (imeSeen) {
+            systemActive = false
+            if (textFocused) runCatching { boxFocus.requestFocus() }
+        }
+    }
+    val typing = padOpen || systemActive
+    val boxBottom = remember { IntArray(1) }
+    DisposableEffect(typing, lift) {
+        if (typing && lift != null) lift.fieldBottom = boxBottom[0]
+        onDispose { if (typing && lift != null && lift.fieldBottom == boxBottom[0]) lift.fieldBottom = 0 }
+    }
+
     val shape = RoundedCornerShape(12f.cv)
     Box(
         modifier
@@ -89,41 +219,116 @@ internal fun ControllerField(
             .clip(shape)
             .background(RemoteLinkColors.SettingsRowBg)
             .border(1f.cv, RemoteLinkColors.PanelBorder, shape)
-            // Physical keyboard typing straight into the focused field.
+            .onGloballyPositioned { coords ->
+                boxBottom[0] =
+                    (coords.positionInWindow().y + coords.size.height).roundToInt() +
+                        (lift?.offset ?: 0)
+                if (lift != null && typing) lift.fieldBottom = boxBottom[0]
+            }
+            .focusRequester(boxFocus)
             .onKeyEvent { e ->
+                // A controller (or Enter) opens the app's keyboard.
+                if (e.key in ActivateKeys) {
+                    if (e.type == KeyEventType.KeyUp) padOpen = true
+                    return@onKeyEvent true
+                }
+                // Physical keyboard typing straight into the focused box.
                 if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
                 if (e.key == Key.Backspace) {
-                    if (current.isNotEmpty()) onValueChange(current.dropLast(1))
+                    if (latest.text.isNotEmpty()) change(latest.text.dropLast(1))
                     return@onKeyEvent true
                 }
                 val typed = accept(e.utf16CodePoint.toChar(), kind)
-                if (typed != null && e.utf16CodePoint > 32) {
-                    if (current.length < maxLen) onValueChange(current + typed)
+                if (typed != null && (e.utf16CodePoint > 32 || (kind == KbKind.Text && typed == ' '))) {
+                    if (latest.text.length < maxLen) change(latest.text + typed)
                     true
                 } else false
             }
-            .navClickable(shape) { open = true }
+            .focusRing(shape)
+            .focusable()
+            // A touch opens Android's keyboard.
+            .pointerInput(Unit) { detectTapGestures(onTap = { systemActive = true }) }
             .padding(horizontal = 16f.cv, vertical = 8f.cv),
         contentAlignment = if (centered) Alignment.Center else Alignment.CenterStart,
     ) {
-        val empty = value.isEmpty()
-        Text(
-            if (empty) placeholder.ifEmpty { " " } else value,
-            color = if (empty) RemoteLinkColors.TextMuted else RemoteLinkColors.TextPrimary,
-            fontFamily = Baloo2,
-            fontWeight = FontWeight.ExtraBold,
-            fontSize = 30f.cvSp,
-            textAlign = if (centered) TextAlign.Center else TextAlign.Start,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-    if (open)
-        GamepadKeyboard(title, value, kind, maxLen, onValueChange) { accepted ->
-            open = false
-            onClosed?.invoke(accepted)
+        val textStyle =
+            TextStyle(
+                color = RemoteLinkColors.TextPrimary,
+                fontFamily = Baloo2,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 30f.cvSp,
+                textAlign = if (centered) TextAlign.Center else TextAlign.Start)
+        if (systemActive) {
+            BasicTextField(
+                value = fieldValue,
+                onValueChange = { edited ->
+                    val text = filter(edited.text, kind, maxLen)
+                    fieldValue = TextFieldValue(text, TextRange(text.length))
+                    if (text != latest.text) change(text)
+                },
+                modifier =
+                    Modifier.fillMaxWidth().focusRequester(textFocus).onFocusChanged {
+                        // Only a box that had focus and lost it is left (the first report is
+                        // "not focused" before the focus request lands).
+                        val left = textFocused && !it.isFocused
+                        textFocused = it.isFocused
+                        if (left) systemActive = false
+                    },
+                textStyle = textStyle,
+                singleLine = true,
+                cursorBrush = SolidColor(Color.White),
+                keyboardOptions =
+                    KeyboardOptions(
+                        capitalization =
+                            when (kind) {
+                                KbKind.Code -> KeyboardCapitalization.Characters
+                                KbKind.Address -> KeyboardCapitalization.None
+                                KbKind.Text -> KeyboardCapitalization.Sentences
+                            },
+                        autoCorrect = false,
+                        keyboardType =
+                            when (kind) {
+                                KbKind.Code -> KeyboardType.Ascii
+                                KbKind.Address -> KeyboardType.Uri
+                                KbKind.Text -> KeyboardType.Text
+                            },
+                        imeAction = if (onFull != null) ImeAction.Next else ImeAction.Done),
+                keyboardActions =
+                    KeyboardActions(
+                        onAny = {
+                            systemActive = false
+                            softKeyboard?.hide()
+                            runCatching { boxFocus.requestFocus() }
+                            onClosed?.invoke(true)
+                        }),
+            )
+        } else {
+            val empty = value.isEmpty()
+            Text(
+                if (empty) placeholder.ifEmpty { " " } else value,
+                style = textStyle,
+                color = if (empty) RemoteLinkColors.TextMuted else RemoteLinkColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
+    }
+    if (padOpen)
+        GamepadKeyboard(
+            title,
+            value,
+            kind,
+            maxLen,
+            onChange = ::change,
+            onHeight = { if (lift != null) lift.padHeight = it }) { accepted ->
+                padOpen = false
+                lift?.padHeight = 0
+                runCatching { boxFocus.requestFocus() }
+                onClosed?.invoke(accepted)
+            }
 }
+
+private class TextHolder(var text: String)
 
 @Composable
 private fun GamepadKeyboard(
@@ -132,10 +337,13 @@ private fun GamepadKeyboard(
     kind: KbKind,
     maxLen: Int,
     onChange: (String) -> Unit,
+    onHeight: (Int) -> Unit,
     onClose: (accepted: Boolean) -> Unit
 ) {
+    DisposableEffect(Unit) { onDispose { onHeight(0) } }
     var shift by remember { mutableStateOf(false) }
-    val current by rememberUpdatedState(value)
+    val latest = remember { TextHolder(value) }
+    latest.text = value
     val first = remember { FocusRequester() }
     // The key is attached a moment after composition; asking too early throws (it crashed when
     // opened straight from a dialog).
@@ -145,12 +353,17 @@ private fun GamepadKeyboard(
     }
 
     fun type(c: Char) {
-        val shown = if (kind == KbKind.Address && !shift && c.isLetter()) c.lowercaseChar() else c
+        val shown = if (kind != KbKind.Code && !shift && c.isLetter()) c.lowercaseChar() else c
         val typed = accept(shown, kind) ?: return
-        if (current.length < maxLen) onChange(current + typed)
+        if (latest.text.length < maxLen) {
+            latest.text += typed
+            onChange(latest.text)
+        }
     }
     fun delete() {
-        if (current.isNotEmpty()) onChange(current.dropLast(1))
+        if (latest.text.isEmpty()) return
+        latest.text = latest.text.dropLast(1)
+        onChange(latest.text)
     }
 
     // Holding delete repeats like a computer's backspace: one delete at once, then after a pause a
@@ -216,6 +429,7 @@ private fun GamepadKeyboard(
                     // Full screen width at the bottom, like a system keyboard.
                     Column(
                         Modifier.fillMaxWidth()
+                            .onSizeChanged { onHeight(it.height) }
                             .clip(RoundedCornerShape(topStart = 16f.cv, topEnd = 16f.cv))
                             .background(Color(0xFA0E1530))
                             .border(
@@ -223,6 +437,22 @@ private fun GamepadKeyboard(
                                 RemoteLinkColors.PanelBorder,
                                 RoundedCornerShape(topStart = 16f.cv, topEnd = 16f.cv))
                             .onPreviewKeyEvent { e ->
+                                // A physical keyboard types straight in while this is open.
+                                if (e.type == KeyEventType.KeyDown) {
+                                    if (e.key == Key.Backspace) {
+                                        delete()
+                                        return@onPreviewKeyEvent true
+                                    }
+                                    val c = e.utf16CodePoint
+                                    if (c > 32 || (c == 32 && kind == KbKind.Text)) {
+                                        val typed = accept(c.toChar(), kind)
+                                        if (typed != null && latest.text.length < maxLen) {
+                                            latest.text += typed
+                                            onChange(latest.text)
+                                        }
+                                        if (typed != null) return@onPreviewKeyEvent true
+                                    }
+                                }
                                 if (e.key == Key.ButtonX) { // held X = held backspace
                                     if (e.type == KeyEventType.KeyDown) startDelete()
                                     else if (e.type == KeyEventType.KeyUp) stopDelete()
@@ -241,7 +471,7 @@ private fun GamepadKeyboard(
                                         true
                                     }
                                     Key.ButtonY -> {
-                                        if (kind == KbKind.Address) shift = !shift
+                                        if (kind != KbKind.Code) shift = !shift
                                         true
                                     }
                                     else -> false
@@ -264,6 +494,7 @@ private fun GamepadKeyboard(
                             add("ASDFG")
                             add("ZXCV")
                             if (kind == KbKind.Address) add(".:/-_")
+                            if (kind == KbKind.Text) add(TextLeftSymbols)
                         }
                         val rightRows = buildList {
                             add("67890")
@@ -271,6 +502,7 @@ private fun GamepadKeyboard(
                             add("HJKL")
                             add("BNM")
                             if (kind == KbKind.Address) add("?=&#@")
+                            if (kind == KbKind.Text) add(TextRightSymbols)
                         }
 
                         @Composable
@@ -282,7 +514,7 @@ private fun GamepadKeyboard(
                                         horizontalArrangement = Arrangement.spacedBy(6f.cv)) {
                                             var used = 0
                                             if (left && r == 3) {
-                                                if (kind == KbKind.Address)
+                                                if (kind != KbKind.Code)
                                                     KbKey(
                                                         "Shift",
                                                         Modifier.weight(1f),
@@ -294,13 +526,13 @@ private fun GamepadKeyboard(
                                             }
                                             chars.forEachIndexed { i, ch ->
                                                 val label =
-                                                    if (kind == KbKind.Address &&
+                                                    if (kind != KbKind.Code &&
                                                         !shift &&
                                                         ch.isLetter())
                                                         ch.lowercaseChar()
                                                     else ch
                                                 KbKey(
-                                                    label.toString(),
+                                                    if (ch == ' ') "Space" else label.toString(),
                                                     Modifier.weight(1f)
                                                         .then(
                                                             if (left && r == 0 && i == 0)
@@ -388,7 +620,7 @@ private fun GamepadKeyboard(
                                         Row(
                                             Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceEvenly) {
-                                                if (kind == KbKind.Address)
+                                                if (kind != KbKind.Code)
                                                     PadHint(PadButton.North, "shift", big = true)
                                                 PadHint(PadButton.East, "close", big = true)
                                             }

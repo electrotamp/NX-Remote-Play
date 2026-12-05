@@ -48,7 +48,7 @@ void UdpmVideo_NatOffer(u8 key[16])
 }
 static struct sockaddr_in g_peer;
 static u64 g_lastHeardUs, g_lastReportUs;
-static u32 g_eagain, g_dropped, g_hellos;
+static u32 g_eagain, g_dropped, g_nacks, g_keyRequests, g_hellos;
 static u64 g_lastFrameUs, g_frameGapUs, g_frameSendUs, g_frameAgeUs;
 static u64 g_audioUs, g_waitUs, g_drainUs, g_reportUs;
 static UdpmFeedback g_fb;
@@ -245,10 +245,12 @@ static void Drain(u32 tcpPeerIp)
         if (type == UdpmType_Nack && UdpmReadNack(rx, (size_t)r, g_session, &nk))
         {
             UdpmSenderHandleNack(&g_tx, &nk);
+            g_nacks++;
         }
         else if (type == UdpmType_KeyframeRequest && UdpmReadKeyframeRequest(rx, (size_t)r, g_session, &v))
         {
             NxrpVideo_RequestKeyframe();
+            g_keyRequests++;
         }
         else if (type == UdpmType_Congestion && UdpmReadCongestion(rx, (size_t)r, g_session, &cg))
         {
@@ -347,7 +349,7 @@ bool UdpmVideo_Bind(int tcpSocket, u32 waitMs, const char *relayIp, u16 relayPor
                        SocketBsdSessions());
     UdpmSenderInit(&g_tx, &cfg, g_session, g_rtx, RTX_SLOTS, SendDg, NowUs, SleepUs, NULL);
     g_txReady = true;
-    g_eagain = g_dropped = g_hellos = 0;
+    g_eagain = g_dropped = g_nacks = g_keyRequests = g_hellos = 0;
     memset(&g_fb, 0, sizeof(g_fb));
     g_maxBsdUs = 0;
     g_lastHeardUs = g_lastReportUs = NowUs(NULL);
@@ -504,6 +506,10 @@ void UdpmVideo_Service(void)
                            g_control.target_bps, g_control.reductions, g_control.recoveries,
                            g_fb.frames_dropped, g_fb.jitter_us, g_fb.playout_delay_us, g_control.cong_reports,
                            g_control.cong_cuts);
+        // The repair record (parity, resends, what the viewer got and lost) for stall questions.
+        NetworkSupportLine("UDP repair dg=%u parity=%u nacks=%u keyreq=%u rx_got=%u rx_lost=%u fec=%u",
+                           s->datagrams, s->parity_datagrams, g_nacks, g_keyRequests, g_fb.packets_received,
+                           g_fb.packets_lost, g_fb.shards_recovered_fec);
         NetworkSupportLine("UDP loop audio_us=%u wait_us=%u drain_us=%u previous_report_us=%u",
                            (u32)g_audioUs, (u32)g_waitUs, (u32)g_drainUs, (u32)g_reportUs);
         u32 send[HIST_BUCKETS], wait[HIST_BUCKETS], sendGap[HIST_BUCKETS], captureGap[HIST_BUCKETS];
@@ -531,7 +537,7 @@ void UdpmVideo_Service(void)
         g_frameGapUs = g_frameSendUs = g_frameAgeUs = 0;
         g_maxBsdUs = 0;
         memset(&g_tx.stats, 0, sizeof(g_tx.stats));
-        g_eagain = g_dropped = g_hellos = 0;
+        g_eagain = g_dropped = g_nacks = g_keyRequests = g_hellos = 0;
         g_lastReportUs = now;
     }
 }

@@ -3,7 +3,7 @@
  * libstratosphere's own entrypoint hooks (its shim already owns __appInit/__appExit/main,
  * see main.c's notes), calling straight into the renamed TCP transport sysmodule logic. This
  * sequence is modeled on applet-mitm's own InitializeSystemModule/Startup/Main - the same
- * pattern that registered vi:u/vi:m and ran clean on .198 tonight - not a fresh guess.
+ * pattern that registered vi:u/vi:m and ran cleanly in testing - not a fresh guess.
  */
 #include <stratosphere.hpp>
 #include "unified_entry.h"

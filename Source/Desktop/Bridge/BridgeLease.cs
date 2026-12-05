@@ -29,7 +29,7 @@ internal sealed class BridgeLease
     {
         var request = scope with { Action = action, Generation = action == 0 ? 0 : Route?.Generation ?? throw new InvalidOperationException("No bridge lease.") };
         var challenge = await signal.Challenge(request, cancel);
-        BridgeSignalingClient.ValidateChallenge(challenge, request);
+        BridgeSignalingClient.ValidateChallenge(challenge, request, signal.ServerClockOffset, signal.ClockTolerance);
         var proof = await sign(challenge.Canonical, cancel);
         bool prepared = false;
         try
@@ -56,8 +56,9 @@ internal sealed class BridgeLease
                 throw new IOException("Signaling acknowledgement changed the requested owner scope.");
             if (action != 2)
             {
-                long remaining = route.ExpiresAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                if (remaining <= 0 || remaining > 20000) throw new IOException("Invalid bridge lease lifetime.");
+                long remaining = route.ExpiresAt - (DateTimeOffset.UtcNow + signal.ServerClockOffset).ToUnixTimeMilliseconds();
+                double slack = signal.ClockTolerance.TotalMilliseconds;
+                if (remaining <= -slack || remaining > 20000 + slack) throw new IOException("Invalid bridge lease lifetime.");
                 // Commit one local USB handoff only after the server accepted a
                 // claim. Server lease renewals retain fresh Switch signatures but
                 // intentionally send no recurring USB delegation traffic.

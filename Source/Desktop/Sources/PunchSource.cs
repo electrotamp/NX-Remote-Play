@@ -37,6 +37,10 @@ internal sealed class PunchSource(string server, int port, string id, string pas
     UdpmClientChannel? udp;
     Channel<byte[]>? udpQueue;
     byte[]? handshakeResponse;
+    bool hostTakesName;   // the host acknowledged the viewer-name feature in its handshake response
+    byte[]? hostKeyChallenge;   // the host asked for a device key: its challenge (response bytes 56..71)
+    bool hostTakesPadRelease;
+    public bool TakesPadRelease => hostTakesPadRelease;
     internal async Task ConnectDirect(IPEndPoint endpoint)
     {
         ValidateCredentials(id, password);
@@ -46,6 +50,7 @@ internal sealed class PunchSource(string server, int port, string id, string pas
             await Authenticate(client.GetStream(), password, Cancellation);
             Route = "Local network";
             await DoHandshake(StreamKind.Both);
+            await SendNickname();
             StartUdp();
         }
         catch { Dispose(); throw; }
@@ -81,7 +86,7 @@ internal sealed class PunchSource(string server, int port, string id, string pas
                     var addresses = await Dns.GetHostAddressesAsync(server, AddressFamily.InterNetwork, Cancellation);
                     if (addresses.Length == 0) throw new IOException("The server has no IPv4 address.");
                     udp.Connect(addresses[0], port);
-                    await udp.SendAsync(Encoding.ASCII.GetBytes($"PUNCHWAKE {id} {password}\n"), Cancellation);
+                    await udp.SendAsync(Encoding.ASCII.GetBytes($"PUNCHWAKE {id} {password}{UpdateCheck.RendezvousTag}\n"), Cancellation);
                     using var wake = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
                     wake.CancelAfter(3000);
                     try
@@ -114,7 +119,7 @@ internal sealed class PunchSource(string server, int port, string id, string pas
                         catch (SocketException ex) when (tries < 20 && ex.SocketErrorCode is SocketError.AccessDenied or SocketError.AddressAlreadyInUse) { }
                     }
                     using var signal = opened;
-                    await WriteLine(signal.GetStream(), $"{(ticketJoin ? "PUNCHJOIN2" : "PUNCHJOIN")} {id} {password}", Cancellation);
+                    await WriteLine(signal.GetStream(), $"{(ticketJoin ? "PUNCHJOIN2" : "PUNCHJOIN")} {id} {password}{UpdateCheck.RendezvousTag}", Cancellation);
                     reply = await ReadLine(signal.GetStream(), Cancellation);
                     if (ticketJoin && reply == "ERR BADCMD") { ticketJoin = false; continue; }
                     if (reply != "ERR NOTFOUND") break;
@@ -132,6 +137,7 @@ internal sealed class PunchSource(string server, int port, string id, string pas
                 Route = "Internet";
             }
             await DoHandshake(StreamKind.Both);
+            await SendNickname();
             StartUdp();
         }
         catch { Dispose(); throw; }
@@ -281,6 +287,11 @@ internal sealed class PunchSource(string server, int port, string id, string pas
         bytes[9] |= (byte)(FeatureDeliveryFeedback | FeatureUdpm | (rendezvous is not null ? FeatureUdpmNat : 0));
         await Stream.WriteAsync(bytes, Cancellation);
         handshakeResponse = await ReadExact(expectedLength);
+        hostTakesName = handshakeResponse.Length >= ViewerName.AckOffset + 4 && BinaryPrimitives.ReadUInt32LittleEndian(handshakeResponse.AsSpan(ViewerName.AckOffset)) == ViewerName.Ack;
+        hostKeyChallenge = handshakeResponse.Length >= DeviceKey.ChallengeOffset + DeviceKey.ChallengeBytes &&
+            BinaryPrimitives.ReadUInt32LittleEndian(handshakeResponse.AsSpan(DeviceKey.AckOffset)) == DeviceKey.Ack
+            ? handshakeResponse[DeviceKey.ChallengeOffset..(DeviceKey.ChallengeOffset + DeviceKey.ChallengeBytes)] : null;
+        hostTakesPadRelease = handshakeResponse.Length >= PadRelease.AckOffset + 4 && BinaryPrimitives.ReadUInt32LittleEndian(handshakeResponse.AsSpan(PadRelease.AckOffset)) == PadRelease.Ack;
         rendezvousEndpoint = rendezvous;
         return handshakeResponse;
     }
@@ -295,6 +306,14 @@ internal sealed class PunchSource(string server, int port, string id, string pas
             return addresses.Length > 0 ? new IPEndPoint(addresses[0], port) : null;
         }
         catch (Exception ex) when (ex is SocketException or ArgumentException) { return null; }
+    }
+
+    // Tells a host that understands it what this computer is called, then proves this computer's device key when the host asks,
+    // so the host can remember and trust it (Sources/DeviceKey.cs).
+    async Task SendNickname()
+    {
+        if (hostTakesName) await SendInput(ViewerName.Packet(ViewerName.Local()));
+        if (hostKeyChallenge is { } challenge && DeviceKey.Packet(challenge) is { } key) await SendInput(key);
     }
 
     // Called once the handshake is done: starts the UDP receiver when the console offered one.

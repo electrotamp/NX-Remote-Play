@@ -46,7 +46,7 @@ ROMFS		:=	romfs
 
 APP_TITLE	:=	NX Remote Play
 APP_AUTHOR	:=	NX Remote Play
-APP_VERSION	:=	1.0.0-beta.1
+APP_VERSION	:=	1.0.0-beta.2
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -63,7 +63,7 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -std=gnu++17
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lcurl -lz -lglfw3 -lEGL -lglapi -ldrm_nouveau -lnx -lm -lstdc++fs
+LIBS	:= -lcurl -lz -lmbedcrypto -lglfw3 -lEGL -lglapi -ldrm_nouveau -lnx -lm -lstdc++fs
 
 
 # NVTEGRA hardware decoding uses FFmpeg and its transitive static dependencies.

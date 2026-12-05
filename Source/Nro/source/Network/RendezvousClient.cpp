@@ -54,7 +54,7 @@ void PollServerReachability()
     auto now = std::chrono::steady_clock::now();
     if (!waitingForReachabilityReply && now >= nextReachabilityPingSend)
     {
-        static const char *ping = "REFRESH __reachability_probe__ __reachability_probe__";
+        static const char *ping = "REFRESH __reachability_probe__ __reachability_probe__" NXRP_RENDEZVOUS_TAG;
         Transport::SendTo(reachabilitySocket, serverHost.c_str(), serverPort, ping, (int)strlen(ping));
         waitingForReachabilityReply = true;
         reachabilityReplyDeadline = now + std::chrono::milliseconds(2000);
@@ -217,6 +217,21 @@ bool SendInputState(bool touchActive, float touchX, float touchY, uint64_t butto
 void SendHomeTap()
 {
     Punch::SendHomeTap();
+}
+
+void SetControllerEnabled(bool enabled)
+{
+    Punch::SetControllerEnabled(enabled);
+}
+
+void SetViewerName(const std::string &name)
+{
+    Punch::SetViewerName(name);
+}
+
+void SetDeviceId(const uint8_t *id)
+{
+    Punch::SetDeviceId(id);
 }
 
 // Stop the active connector before the application releases its resources.

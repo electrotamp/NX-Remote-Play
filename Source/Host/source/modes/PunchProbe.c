@@ -3,6 +3,10 @@
 #include "modes.h"
 #include "../net/sockets.h"
 #include "../net/server_config.h"
+#include "../net/viewer_name.h"
+#include "../net/pad_release.h"
+#include "../net/device_id.h"
+#include "../net/device_key.h"
 #include "../capture.h"
 #include "../nxrp_video.h"
 #include "../hidplus/udp_manager.hpp"
@@ -30,7 +34,7 @@
 #define PROBE_HOST_MAX 64
 #define PROBE_ID_MAX 32
 #define PROBE_PASSWORD_MAX 64
-#define PROBE_LINE_MAX 96
+#define PROBE_LINE_MAX 128
 
 // Same bounded-window value RelayProbe.c already proved safe - reused deliberately, not
 // re-derived, since "a single attempt, bounded to this long, then give up" is exactly the
@@ -46,7 +50,7 @@
 #define TRIGGER_HOLD_NS (5ULL * 1000 * 1000 * 1000)
 #define GAME_FOCUSED_WINDOW_NS (2ULL * 1000 * 1000 * 1000)
 
-// Dedicated test port - deliberately NOT 9911/9922 (TCP_MODE's real video/audio ports).
+// Dedicated test port - deliberately NOT 9911/9922 (the old SysDVR network mode's video/audio ports).
 // A failure or even a crash in this probe's socket handling must never be able to affect
 // real streaming; using an unrelated port makes that a structural guarantee, not just a
 // hoped-for outcome. Also the port the relay observes and the port the real punch attempt
@@ -267,6 +271,16 @@ static bool StreamHandshake(int socket, const u8 *requiredTicket, ProtoParsedHan
         }
     }
 
+    // A viewer the host owner just kicked is turned away before anything (display, memory report) is changed for it.
+    if (Viewers_OriginRefused(socket))
+    {
+        ProtoHandshakeResponse refusal = {0};
+        refusal.Code = Handshake_UnknownFailure;
+        refusal.MemoryPools.QueryResult = UINT32_MAX;
+        SocketSendControlAll(socket, &refusal, sizeof(refusal));
+        return false;
+    }
+
     // Accept_Any so a client may ALSO ask for audio (MetaFlags bit 1) on this same
     // connection; audio packets carry PacketMeta_Type_Audio in their header so the client can
     // demux. A client that asks for video only (the NRO) gets exactly the old behaviour.
@@ -303,6 +317,20 @@ static bool StreamHandshake(int socket, const u8 *requiredTicket, ProtoParsedHan
             }
         }
     }
+    // Tell the viewer it may send its name (see net/viewer_name.h). Bytes 36..39 are the high half of AppletUsed, which only
+    // a memory report fills with a real value, so the report keeps them.
+    if (parsed.Result.Code == Handshake_Ok && !(reqBuffer[9] & ExtraFeatureFlags_MemoryDiag))
+    {
+        parsed.Result.MemoryPools.AppletUsed |= (u64)VN_ACK << 32;
+        // and that it may ask to give up its pad (net/pad_release.h); bytes 40..43 likewise only carry a memory report.
+        parsed.Result.MemoryPools.SystemSize |= PR_ACK;
+        // and that it may send its device ID (net/device_id.h), in the high half of the same field.
+        parsed.Result.MemoryPools.SystemSize |= (u64)DI_ACK << 32;
+        // and that it may prove its device key: DK_ACK in bytes 48..51 and a fresh challenge in bytes 56..71.
+        randomGet(parsed.KeyChallenge, sizeof(parsed.KeyChallenge));
+        parsed.Result.MemoryPools.SystemUsed = DK_ACK;
+        memcpy(&parsed.Result.MemoryPools.SystemUnsafeSize, parsed.KeyChallenge, DK_CHALLENGE_BYTES);
+    }
     if (!SocketSendControlAll(socket, &parsed.Result, sizeof(parsed.Result)))
     {
         if (parsed.UdpOffer)
@@ -332,7 +360,8 @@ static void StreamRun(Viewer *v, int socket, const ProtoParsedHandshake *parsedI
     Viewers_Attach(v, socket, wantAudio, parsedIn->AudioBatching,
                    parsedIn->OpusAudio);
     Viewers_EnableFeedback(v, parsedIn->DeliveryFeedback, udp);
-    if ((!Viewers_VideoStartInput(v)))
+    Viewers_SetChallenge(v, parsedIn->KeyChallenge);
+    if (!Viewers_VideoStartInput(v))
     {
         Viewers_Detach(v);
         ProtoClientGlobalStateDisconnected();
@@ -712,8 +741,8 @@ static void PunchProbeAttemptCore(Viewer *v, u16 attemptPort, PunchMap *map)
     // the trailing 2 (PUNCHHOST2 / PUNCHHOSTAUTH2) = "I understand the connection ticket". An older
     // rendezvous server answers ERR BADCMD; register again the old way below (then the source-IP pin stays the
     // only rule). Provisioned (direct-owner) consoles register with the AUTH variant - they must get the ticket too.
-    int n = protectedHost ? npf_snprintf(cmd, sizeof(cmd), "PUNCHHOSTAUTH2 %s %s\n", g_id, ticket)
-                          : npf_snprintf(cmd, sizeof(cmd), "PUNCHHOST2 %s %s\n", g_id, g_password);
+    int n = protectedHost ? npf_snprintf(cmd, sizeof(cmd), "PUNCHHOSTAUTH2 %s %s" NXREMOTEPLAY_RENDEZVOUS_TAG "\n", g_id, ticket)
+                          : npf_snprintf(cmd, sizeof(cmd), "PUNCHHOST2 %s %s" NXREMOTEPLAY_RENDEZVOUS_TAG "\n", g_id, g_password);
     memset(ticket, 0, sizeof(ticket));
     if (n <= 0 || (size_t)n >= sizeof(cmd) || !SocketSendControlAll(relaySocket, cmd, (u32)n))
     {
@@ -1348,7 +1377,7 @@ void PunchProbe_StartButtonWatcher(FsFileSystem *sdCard)
         return;
     }
 
-    Viewers_Init();
+    Viewers_LoadConfig(sdCard); // permissions, trusted devices; also installs the per-viewer socket send hook
 
     LaunchThread(&LanHostThreadHandle, LanHostThread, NULL, LanHostStackArea, sizeof(LanHostStackArea), 0x2C);
 
