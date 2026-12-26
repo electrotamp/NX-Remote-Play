@@ -4,7 +4,7 @@ Installs what is needed and builds the NX Remote Play clients and Switch host fr
 Double-click Build.cmd, which starts this script. Windows blocks starting a .ps1 directly by default. From a Command Prompt:
 
     Build.cmd -CheckOnly
-    Build.cmd -Only Desktop,Android
+    Build.cmd -Only Desktop
 
 Result: Build\package, laid out like a release. Logs: Build\logs. The versions used: Build\logs\versions.txt.
 Missing tools are installed after one confirmation (-Yes skips it). Run the same command again after a Windows restart if it asks for one.
@@ -12,16 +12,13 @@ Missing tools are installed after one confirmation (-Yes skips it). Run the same
 The Switch parts build in Docker against the newest Atmosphere, libnx and devkitPro packages. If they do not apply or build,
 it falls back to the versions the release was tested with. -Pinned uses those versions from the start. -Refresh rebuilds the image.
 
-The APK is unsigned unless -Keystore and -KeyAlias are given, with the passwords in the environment
-variables NXRP_ANDROID_STORE_PASSWORD and NXRP_ANDROID_KEY_PASSWORD.
+The Android app is not part of this source and is not built here.
 #>
 [CmdletBinding()]
 param(
     [string]$OutputPath = '',
-    [string[]]$Only = @('Host', 'Nro', 'Donor', 'Android', 'Desktop'),
+    [string[]]$Only = @('Host', 'Nro', 'Donor', 'Desktop'),
     [string]$AtmospherePath = '',   # an already built, patched checkout; default: Build\deps\Atmosphere, created on first use
-    [string]$Keystore = '',
-    [string]$KeyAlias = '',
     [int]$Jobs = [Environment]::ProcessorCount,
     [switch]$Pinned,
     [switch]$Refresh,
@@ -44,11 +41,10 @@ $wants = @{}
 # powershell -File passes a comma-separated list as one string.
 $Only = @($Only -split ',' | ForEach-Object { $_.Trim() })
 foreach ($component in $Only) {
-    if ($component -notin 'Host', 'Nro', 'Donor', 'Android', 'Desktop') { throw "Unknown component '$component'. Use Host, Nro, Donor, Android or Desktop." }
+    if ($component -notin 'Host', 'Nro', 'Donor', 'Desktop') { throw "Unknown component '$component'. Use Host, Nro, Donor or Desktop." }
     $wants[$component] = $true
 }
 $needsDocker = $wants.Host -or $wants.Nro -or $wants.Donor
-$androidPlatform = 'android-' + [regex]::Match((Get-Content -LiteralPath (Join-Path $root 'Source\Android\app\build.gradle') -Raw), 'compileSdk\s+(\d+)').Groups[1].Value
 
 function Test-Succeeds([string]$Program, [string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
@@ -60,8 +56,6 @@ function Test-Succeeds([string]$Program, [string[]]$Arguments) {
 
 function Update-Environment {
     $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User') + ';' + $env:PATH
-    $javaHome = [Environment]::GetEnvironmentVariable('JAVA_HOME', 'Machine')
-    if ($javaHome) { $env:JAVA_HOME = $javaHome }
 }
 
 function Find-Docker {
@@ -83,38 +77,6 @@ function Find-Clang {
     return $null
 }
 
-function Get-AndroidSdkFolders { @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, (Join-Path $env:LOCALAPPDATA 'Android\Sdk')) | Where-Object { $_ } }
-
-function Find-AndroidSdk {
-    foreach ($candidate in Get-AndroidSdkFolders) {
-        if (Test-Path -LiteralPath (Join-Path $candidate "platforms\$androidPlatform")) { return $candidate }
-    }
-    return $null
-}
-
-function Find-Apksigner([string]$Sdk) {
-    $folders = Get-ChildItem -LiteralPath (Join-Path $Sdk 'build-tools') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'apksigner.bat') }
-    $newest = $folders | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-    if ($newest) { return Join-Path $newest.FullName 'apksigner.bat' }
-    return $null
-}
-
-function Find-Jdk {
-    $candidates = @()
-    if ($env:JAVA_HOME) { $candidates += Join-Path $env:JAVA_HOME 'bin\javac.exe' }
-    $command = Get-Command javac.exe -ErrorAction SilentlyContinue
-    if ($command) { $candidates += $command.Source }
-    $candidates += @(Get-ChildItem -Path "$env:ProgramFiles\Microsoft\jdk-*\bin\javac.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-    foreach ($javac in $candidates) {
-        if (-not (Test-Path -LiteralPath $javac)) { continue }
-        $ErrorActionPreference = 'Continue'
-        $text = (& $javac -version 2>&1 | Out-String)
-        $ErrorActionPreference = 'Stop'
-        if ($text -match 'javac (\d+)' -and [int]$Matches[1] -ge 17) { return Split-Path -Parent (Split-Path -Parent $javac) }
-    }
-    return $null
-}
-
 function Test-DotnetSdk {
     if (-not (Get-Command dotnet.exe -ErrorAction SilentlyContinue)) { return $false }
     return @(@(& dotnet --list-sdks) -match '^9\.').Count -gt 0
@@ -127,23 +89,11 @@ function Get-MissingTools {
         if (-not (Test-Succeeds 'wsl.exe' @('--status'))) { [void]$missing.Add('WSL') }
         [void]$missing.Add('Docker Desktop')
     }
-    if ($wants.Android) {
-        if (-not (Find-Jdk)) { [void]$missing.Add('JDK 17') }
-        $sdk = Find-AndroidSdk
-        if (-not $sdk -or ($Keystore -and -not (Find-Apksigner $sdk))) { [void]$missing.Add('Android SDK') }
-    }
     if ($wants.Desktop) {
         if (-not (Test-DotnetSdk)) { [void]$missing.Add('.NET 9 SDK') }
         if (-not (Find-Clang)) { [void]$missing.Add('llvm-mingw') }
     }
     return , $missing
-}
-
-function Test-SigningInput {
-    if (-not $Keystore) { return }
-    if (-not (Test-Path -LiteralPath $Keystore)) { throw "Keystore not found: $Keystore" }
-    if (-not $KeyAlias) { throw '-KeyAlias is required with -Keystore' }
-    if (-not $env:NXRP_ANDROID_STORE_PASSWORD -or -not $env:NXRP_ANDROID_KEY_PASSWORD) { throw 'Set NXRP_ANDROID_STORE_PASSWORD and NXRP_ANDROID_KEY_PASSWORD to sign the APK' }
 }
 
 # Runs a program with its output in Build\logs\<label>.log and judges it by the exit code only:
@@ -172,40 +122,8 @@ function Install-WithWinget([string]$Id, [string[]]$Extra = @()) {
     $ErrorActionPreference = 'Stop'
 }
 
-function Install-AndroidSdk {
-    Update-Environment
-    $env:JAVA_HOME = Find-Jdk
-    $sdk = @(Get-AndroidSdkFolders)[0]
-    $env:ANDROID_HOME = $sdk
-    $repository = 'https://dl.google.com/android/repository/'
-    $catalog = [xml](Invoke-WebRequest -UseBasicParsing ($repository + 'repository2-3.xml')).Content
-    $sdkmanager = Join-Path $sdk 'cmdline-tools\latest\bin\sdkmanager.bat'
-    if (-not (Test-Path -LiteralPath $sdkmanager)) {
-        $tools = $catalog.DocumentElement.remotePackage | Where-Object { $_.path -eq 'cmdline-tools;latest' }
-        $archive = ($tools.archives.archive | Where-Object { $_.'host-os' -eq 'windows' }).complete.url
-        $download = Join-Path $env:TEMP $archive
-        Invoke-WebRequest -UseBasicParsing ($repository + $archive) -OutFile $download
-        $unpacked = Join-Path $env:TEMP 'nxrp-android-cmdline-tools'
-        Remove-Item -LiteralPath $unpacked -Recurse -Force -ErrorAction SilentlyContinue
-        Expand-Archive -LiteralPath $download -DestinationPath $unpacked
-        New-Item -ItemType Directory -Force -Path (Join-Path $sdk 'cmdline-tools') | Out-Null
-        Move-Item -LiteralPath (Join-Path $unpacked 'cmdline-tools') -Destination (Join-Path $sdk 'cmdline-tools\latest')
-        Remove-Item -LiteralPath $download -Force
-    }
-    $buildTools = $catalog.DocumentElement.remotePackage | Where-Object { $_.path -match '^build-tools;\d+\.\d+\.\d+$' } |
-        Sort-Object { [version]($_.path -replace '^build-tools;', '') } -Descending | Select-Object -First 1
-    $log = Join-Path $logs 'install.log'
-    $ErrorActionPreference = 'Continue'
-    ("y`n" * 40) | & $sdkmanager "--sdk_root=$sdk" --licenses *>> $log
-    $ErrorActionPreference = 'Stop'
-    # A list file because cmd would split the package names at their semicolons.
-    $list = Join-Path $logs 'android-packages.txt'
-    [IO.File]::WriteAllLines($list, [string[]]@("platforms;$androidPlatform", $buildTools.path))
-    Invoke-Logged 'install' $sdkmanager @("--sdk_root=$sdk", "--package_file=$list")
-}
-
 function Install-Tools([Collections.ArrayList]$Missing) {
-    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue) -and ($Missing | Where-Object { $_ -ne 'Android SDK' })) {
+    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
         # On a new Windows install winget exists but is not registered yet.
         Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
         if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) { throw 'winget is not available: install App Installer from the Microsoft Store, then run this again.' }
@@ -216,8 +134,6 @@ function Install-Tools([Collections.ArrayList]$Missing) {
             'Git' { Install-WithWinget 'Git.Git' }
             'WSL' { Start-Process wsl.exe -Verb RunAs -Wait -ArgumentList '--install', '--no-distribution' }
             'Docker Desktop' { Install-WithWinget 'Docker.DockerDesktop' @('--override', 'install --quiet --accept-license --backend=wsl-2') }
-            'JDK 17' { Install-WithWinget 'Microsoft.OpenJDK.17' }
-            'Android SDK' { Install-AndroidSdk }
             '.NET 9 SDK' { Install-WithWinget 'Microsoft.DotNet.SDK.9' }
             'llvm-mingw' { Install-WithWinget 'MartinStorsjo.LLVM-MinGW.UCRT' }
         }
@@ -344,29 +260,6 @@ function Build-SwitchParts {
     if ($wants.Donor) { Build-Donor }
 }
 
-function Build-Android {
-    Write-Host 'Building the Android app...'
-    $sdk = Find-AndroidSdk
-    $env:JAVA_HOME = Find-Jdk
-    $env:ANDROID_HOME = $sdk
-    $android = Join-Path $root 'Source\Android'
-    Invoke-Logged 'android' $env:COMSPEC @('/d', '/c', "`"$android\gradlew.bat`" --no-daemon :app:assembleRelease") $android
-    $unsigned = Join-Path $android 'app\build\outputs\apk\release\app-release-unsigned.apk'
-    $folder = Join-Path $package 'Android'
-    New-Item -ItemType Directory -Force -Path $folder | Out-Null
-    Get-ChildItem -LiteralPath $folder -File | Remove-Item -Force
-    $name = 'NX-Remote-Play-' + $version.Replace('1.0.0-', '')
-    if ($Keystore) {
-        $signer = Find-Apksigner $sdk
-        Invoke-Logged 'android-sign' $signer @('sign', '--ks', $Keystore, '--ks-key-alias', $KeyAlias, '--ks-pass', 'env:NXRP_ANDROID_STORE_PASSWORD', '--key-pass', 'env:NXRP_ANDROID_KEY_PASSWORD', '--out', (Join-Path $folder "$name.apk"), $unsigned)
-        Invoke-Logged 'android-sign' $signer @('verify', (Join-Path $folder "$name.apk"))
-        # Only used for incremental installs from a development PC.
-        Remove-Item -LiteralPath (Join-Path $folder "$name.apk.idsig") -Force -ErrorAction SilentlyContinue
-    } else {
-        Copy-Item -LiteralPath $unsigned -Destination (Join-Path $folder "$name-unsigned.apk") -Force
-    }
-}
-
 function Build-Desktop {
     Write-Host 'Building the Windows app...'
     $destination = Join-Path $package 'Desktop-Windows'
@@ -428,13 +321,6 @@ function Write-Versions {
         foreach ($line in $packages) { [void]$lines.Add("  $line") }
     }
     if ($wants.Desktop) { [void]$lines.Add(".NET SDK: $(& dotnet --version)") }
-    if ($wants.Android) {
-        $ErrorActionPreference = 'Continue'
-        $javac = (& (Join-Path (Find-Jdk) 'bin\javac.exe') -version 2>&1 | Out-String).Trim()
-        $ErrorActionPreference = 'Stop'
-        [void]$lines.Add("JDK: $javac")
-        [void]$lines.Add("Android platform: $androidPlatform")
-    }
     Set-Content -LiteralPath (Join-Path $logs 'versions.txt') -Value $lines
 }
 
@@ -444,13 +330,10 @@ $startedFromExplorer = (Get-Process -Id $parent -ErrorAction SilentlyContinue).P
 $exitCode = 0
 
 $saved = @{}
-foreach ($name in 'NoDefaultCurrentDirectoryInExePath', 'PATH', 'JAVA_HOME', 'ANDROID_HOME') {
+foreach ($name in 'PATH') {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
-    # With this set, cmd refuses to run gradlew.bat from the current folder.
-    $env:NoDefaultCurrentDirectoryInExePath = $null
-    Test-SigningInput
     $missing = Get-MissingTools
     if ($CheckOnly) {
         if ($missing.Count) {
@@ -467,8 +350,7 @@ try {
     if ($missing.Count) {
         Write-Host 'These tools are missing and will be installed at their newest versions:' -ForegroundColor Yellow
         foreach ($tool in $missing) { Write-Host "  - $tool" }
-        Write-Host 'Continuing accepts their licences, including the Docker Subscription Service Agreement and the Android SDK licence. Windows may ask for permission several times.'
-        if ($missing -contains 'Android SDK') { Write-Host "Google's Android command-line tools say they collect usage data about their commands." }
+        Write-Host 'Continuing accepts their licences, including the Docker Subscription Service Agreement. Windows may ask for permission several times.'
         if (-not $Yes -and (Read-Host 'Continue? (y/n)') -notmatch '^[yY]') { exit 1 }
         Install-Tools $missing
         $missing = Get-MissingTools
@@ -486,12 +368,10 @@ try {
             Build-SwitchParts
         }
     }
-    if ($wants.Android) { Build-Android }
     if ($wants.Desktop) { Build-Desktop }
     Write-PackageFiles
     Write-Versions
     Write-Host "Done: $package" -ForegroundColor Green
-    if (-not $Keystore -and $wants.Android) { Write-Host 'The APK is unsigned: Android will not install it until it is signed.' }
 } catch {
     Write-Host "Build failed: $($_.Exception.Message)" -ForegroundColor Red
     $exitCode = 1

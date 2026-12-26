@@ -15,7 +15,7 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Rendezvous/*.cs" Exclude="../Rendezvous/Program.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../Rendezvous/*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../Shared/OwnerProofBytes.cs;../Shared/BridgeMessages.cs;../Shared/BrowserJoinLink.cs;../Shared/OwnerEnrollmentProtocol.cs;../Shared/ViewerLimits.cs" Link="Protocol/%(Filename)%(Extension)" />
     <EmbeddedResource Include="../Rendezvous/Web/**/*" Link="Web/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>

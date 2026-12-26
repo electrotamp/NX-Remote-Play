@@ -94,7 +94,7 @@ The apps use the project’s connection service to find one another. You do not 
 
 ### Step 1: Download the apps
 
-App downloads are listed under **[GitHub Releases](https://github.com/ElectroTamp/NX-Remote-Play/releases)**. GitHub’s **Code → Download ZIP** gives you the source code, not an app installer.
+App downloads are listed under **[GitHub Releases](https://github.com/ElectroTamp/NX-Remote-Play/releases)**. GitHub’s **Code → Download ZIP** gives you the source code of the open parts, not an app installer.
 
 The second beta includes the Switch, Android and Windows apps, plus the background host for the Switch. The Windows app provides browser play. Server programs are not included.
 
@@ -330,44 +330,36 @@ These notes describe the source layout and build process.
 | `Source/Donor` | Memory support used by the Switch host |
 | `Source/Nro` | The Switch app for hosting controls and playing another Switch |
 | `Source/Desktop` | Windows playback, USB connections and sharing |
-| `Source/Android` | Android app |
-| `Source/Rendezvous` | Connection-service code and browser components shared with the Windows app |
+| `Source/Rendezvous` | Browser-play components built into the Windows app |
 | `Source/Rendezvous.Embedded` | Builds the browser components into the Windows app |
 | `Source/Shared` | Connection messages shared by the apps |
 | `Source/VirtualCamera` | Windows virtual camera |
 
-The connection service introduces devices; it does not relay picture and sound. The Windows app hosts the browser player. The Switch uses hardware H.264 encoding; app connections use UDP with TCP fallback. `PROTOCOL.md` describes the UDP video format.
+The Android app and the connection server are not in this repository. The connection service introduces devices; it does not relay picture and sound. The Windows app hosts the browser player. The Switch uses hardware H.264 encoding; app connections use UDP with TCP fallback. `PROTOCOL.md` describes the UDP video format.
 
 ### Building on Windows
 
 From the full source checkout, double-click **`Build.cmd`**. Right-clicking `Build.ps1` usually does not work, because Windows blocks `.ps1` files by default.
 
-It installs whatever is missing after one confirmation: Git, WSL, Docker Desktop, JDK 17, the Android SDK, the .NET 9 SDK and llvm-mingw. If Windows needs a restart for WSL, restart and run it again. From a Command Prompt, `Build.cmd -CheckOnly` shows what it would install without changing anything.
+It installs whatever is missing after one confirmation: Git, WSL, Docker Desktop, the .NET 9 SDK and llvm-mingw. If Windows needs a restart for WSL, restart and run it again. From a Command Prompt, `Build.cmd -CheckOnly` shows what it would install without changing anything.
 
 The Switch parts build in Docker against the newest Atmosphère, libnx and devkitPro packages. If those fail to apply or build, it falls back to the versions this release was tested with. A build against newer versions has not been tested on a console. Add `-Pinned` to use the tested Atmosphère and libnx from the start, and `-Refresh` to rebuild the Docker image. The versions used are recorded in `Build\logs\versions.txt`.
 
 Output goes to **`Build\package`** and logs to **`Build\logs`**. To select components from a Command Prompt:
 
 ```bat
-Build.cmd -Only Desktop,Android
+Build.cmd -Only Desktop
 ```
 
-> [!NOTE]
-> Android cannot install the default unsigned APK. To sign it, provide `-Keystore`, `-KeyAlias`, and the `NXRP_ANDROID_STORE_PASSWORD` and `NXRP_ANDROID_KEY_PASSWORD` environment variables.
-
-A full build assembles a release-style folder layout. Partial builds may leave out required files. Keep the Switch host, companion, app and firmware-specific patches together.
-
-The connection server is built separately and is not included by `Build.ps1`:
-
-```powershell
-dotnet publish Source\Rendezvous\Rendezvous.csproj -c Release
-```
+A full build assembles a release-style folder layout, without the Android app. Partial builds may leave out required files. Keep the Switch host, companion, app and firmware-specific patches together.
 
 ---
 
 ## 📜 License and acknowledgements
 
-The project license is [GNU GPL version 2](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html). Third-party components keep their own licenses and notices; see the release’s **`LICENSE.txt`** and dependency notices for their terms.
+The source in this repository is licensed under the [GNU GPL version 2](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html). Third-party components keep their own licenses and notices; see the release’s **`LICENSE.txt`** and dependency notices for their terms.
+
+**The Android app is closed source.** Versions after 1.0.0-beta.2 are free to use but may not be copied, changed or redistributed without permission; see [`LICENSE-ANDROID.txt`](LICENSE-ANDROID.txt). Versions 1.0.0-beta.1 and 1.0.0-beta.2 remain under GPL version 2.
 
 NX Remote Play includes modified work derived from:
 

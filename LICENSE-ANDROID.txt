@@ -1,0 +1,38 @@
+NX REMOTE PLAY FOR ANDROID - LICENSE
+
+Copyright (c) 2026 ElectroTamp. All rights reserved.
+
+1. What this covers
+This license covers the NX Remote Play app for Android, in every version released after 1.0.0-beta.2, including its
+code, design, text and artwork ("the App"). It does not cover the Switch, Windows or browser parts of NX Remote Play,
+which are licensed under the GNU General Public License version 2.
+
+2. What you may do
+You may download the App from the official NX Remote Play releases, install it on your own devices and use it free of
+charge.
+
+3. What you may not do without written permission from ElectroTamp
+- copy the App, except as needed to install, use or back it up for yourself;
+- redistribute, re-upload, mirror, sell, rent or bundle the App, or offer it as part of another project;
+- change the App, or make or share other works based on it;
+- decompile, disassemble or otherwise reverse engineer the App, except where the law gives you that right regardless of
+  this license;
+- remove or change its name, credits or notices.
+
+Linking to the official download page is always allowed.
+
+4. Earlier versions
+Versions 1.0.0-beta.1 and 1.0.0-beta.2 were released under the GNU General Public License version 2. This license does
+not change the rights anyone has in those versions.
+
+5. Third-party parts
+The App includes third-party components, such as AndroidX, Kotlin libraries, AMD FidelityFX Super Resolution 1 and the
+Baloo 2 font. They keep their own licenses, listed in the release's LICENSE.txt, and nothing here limits your rights
+under those licenses.
+
+6. No warranty
+The App is provided "as is", without warranty of any kind. To the extent the law allows, ElectroTamp is not liable for
+any damage arising from its use.
+
+7. Ending
+This license ends if you break its terms. You must then stop using the App and delete your copies.
