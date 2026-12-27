@@ -4,7 +4,7 @@
 
 <h1 align="center">NX Remote Play</h1>
 
-<p align="center"><strong>Remote play for Nintendo Switch and Switch Lite.</strong><br>Your game runs on your Switch. You play it on another screen.</p>
+<p align="center"><strong>The first remote play app and service for Nintendo Switch.</strong><br>Your game runs on your Switch. You play it on another screen.</p>
 
 <p align="center">
   <a href="#-beta-limitations-and-privacy"><img alt="Status: beta" src="https://img.shields.io/badge/status-beta-b655a4?style=for-the-badge"></a>
